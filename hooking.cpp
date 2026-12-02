@@ -82,14 +82,6 @@ CUresult (*real_cuGraphLaunch)(CUgraphExec hGraphExec, CUstream hStream) = NULL;
 CUresult (*real_cuLaunchCooperativeKernel)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**) = NULL;
 
 /*
-	Main cuda address resolving API.
-*/
-typedef CUresult (*cuGetProcAddress_t)(const char*, void**, int, unsigned int, void*);
-cuGetProcAddress_t real_cuGetProcAddress = NULL;
-cuGetProcAddress_t real_cuGetProcAddress_v2 = NULL;
-
-
-/*
     APIs that need *context synchronization*.
     running of these API blocks every kernel launch, and they need to wait until all works are completed.
     it's never invoked before one cycle of kernel: kernel-metadata insert-metadata check is finished.
@@ -101,7 +93,11 @@ CUresult (*real_cuLibraryUnload)(CUlibrary) = NULL;
 /*
 	Real instance of dlsym().
 */
-void* (*real_dlsym)(void*, const char*) = NULL;
+static void* real_dlsym(void* handle, const char* symbol) {
+    static void* (*lookup)(void*, const char*) =
+        (void* (*)(void*, const char*))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+    return lookup ? lookup(handle, symbol) : NULL;
+}
 void* cu_handle = NULL;
 
 
@@ -170,10 +166,8 @@ void block(int idx, pthread_mutex_t** mutexes, queue<queue_record>** kqueues) {
 */
 // Resolve driver symbols without passing through our dlsym hook.
 static void* memory_driver_symbol(const char* symbol) {
-    static void* (*loader)(void*, const char*) =
-        (void* (*)(void*, const char*))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
     static void* driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-    return loader && driver ? loader(driver, symbol) : NULL;
+    return driver ? real_dlsym(driver, symbol) : NULL;
 }
 
 static int memory_client_idx() {
@@ -896,343 +890,88 @@ CUresult cuEventSynchronize(CUevent hEvent) {
 	but this is where the hook actaully proceed.
 */
 
-CUresult my_cuGetProcAddress(const char* symbol, void** pfn, int cudaVersion, unsigned int flags, void* symbolStatus) {
+CUresult CUDAAPI my_cuGetProcAddress(const char*, void**, int, cuuint64_t);
+CUresult CUDAAPI my_cuGetProcAddress_v2(const char*, void**, int, cuuint64_t,
+                                        CUdriverProcAddressQueryResult*);
 
-    if (symbol && (strcmp(symbol, "cuMemAlloc") == 0 || strcmp(symbol, "cuMemAlloc_v2") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t))
-                memory_driver_symbol("cuGetProcAddress");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemAlloc_v2"))
-            *pfn = (void*)cuMemAlloc;
-        return status;
-    }
+enum LookupPath { ProcV1 = 1, ProcV2 = 2, Dlsym = 4 };
 
-    if (symbol && (strcmp(symbol, "cuMemAllocHost") == 0 || strcmp(symbol, "cuMemAllocHost_v2") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t))
-                memory_driver_symbol("cuGetProcAddress");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemAllocHost_v2"))
-            *pfn = (void*)cuMemAllocHost;
-        return status;
-    }
+struct HookEntry {
+    const char* query_name;
+    const char* export_name;
+    void* hook;
+    unsigned paths;
+};
 
-    if (symbol && (strcmp(symbol, "cuMemHostAlloc") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t))
-                memory_driver_symbol("cuGetProcAddress");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemHostAlloc"))
-            *pfn = (void*)cuMemHostAlloc;
-        return status;
-    }
+static const unsigned both_proc = ProcV1 | ProcV2;
+static const unsigned all_paths = both_proc | Dlsym;
 
-    if (symbol && (strcmp(symbol, "cuMemFree") == 0 || strcmp(symbol, "cuMemFree_v2") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t))
-                memory_driver_symbol("cuGetProcAddress");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemFree_v2"))
-            *pfn = (void*)cuMemFree;
-        return status;
-    }
+// CUDA can resolve one query name to different exported ABIs or stream variants.
+static const HookEntry driver_hooks[] = {
+    {"cuMemAlloc", "cuMemAlloc_v2", (void*)cuMemAlloc, all_paths},
+    {"cuMemAllocHost", "cuMemAllocHost_v2", (void*)cuMemAllocHost, all_paths},
+    {"cuMemHostAlloc", "cuMemHostAlloc", (void*)cuMemHostAlloc, all_paths},
+    {"cuMemFree", "cuMemFree_v2", (void*)cuMemFree, all_paths},
+    {"cuMemFreeHost", "cuMemFreeHost", (void*)cuMemFreeHost, all_paths},
+    {"cuLibraryLoadData", "cuLibraryLoadData", (void*)cuLibraryLoadData, both_proc},
+    {"cuLibraryGetModule", "cuLibraryGetModule", (void*)cuLibraryGetModule, both_proc},
+    {"cuLibraryUnload", "cuLibraryUnload", (void*)cuLibraryUnload, all_paths},
+    {"cuLaunchKernel", "cuLaunchKernel", (void*)cuLaunchKernel, all_paths},
+    {"cuLaunchKernel", "cuLaunchKernel_ptsz", (void*)cuLaunchKernel_ptsz, both_proc},
+    {"cuLaunchKernelEx", "cuLaunchKernelEx", (void*)cuLaunchKernelEx, ProcV1},
+    {"cuLaunchKernelEx", "cuLaunchKernelEx_ptsz", (void*)cuLaunchKernelEx_ptsz, ProcV1},
+    {"cuGraphLaunch", "cuGraphLaunch", (void*)cuGraphLaunch, ProcV1},
+    {"cuLaunchCooperativeKernel", "cuLaunchCooperativeKernel", (void*)cuLaunchCooperativeKernel, ProcV1},
+    {"cuGetProcAddress", "cuGetProcAddress", (void*)my_cuGetProcAddress, ProcV2 | Dlsym},
+    {"cuGetProcAddress", "cuGetProcAddress_v2", (void*)my_cuGetProcAddress_v2, ProcV2 | Dlsym},
+};
 
-    if (symbol && (strcmp(symbol, "cuMemFreeHost") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t))
-                memory_driver_symbol("cuGetProcAddress");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemFreeHost"))
-            *pfn = (void*)cuMemFreeHost;
-        return status;
-    }
-    // fprintf(stderr, "[HOOK v1] Inside cuGetProcAddress looking for: %s\n", symbol);
-
-    if (symbol && strcmp(symbol, "cuLibraryLoadData") == 0) {
-        fprintf(stderr, "[HOOK v2] Hijacking cuLibraryLoadData pointer assignment!\n");
-        *pfn = (void*)cuLibraryLoadData;
-        return CUDA_SUCCESS;
-    }
-
-    if (symbol && strcmp(symbol, "cuLibraryGetModule") == 0) {
-        fprintf(stderr, "[HOOK v2] Hijacking cuLibraryGetModule pointer assignment!\n");
-        *pfn = (void*)cuLibraryGetModule;
-        return CUDA_SUCCESS;
-    }
-
-    if (symbol && strcmp(symbol, "cuLibraryUnload") == 0) {
-        fprintf(stderr, "[HOOK v2] Hijacking cuLibraryUnload pointer assignment!\n");
-        *pfn = (void*)cuLibraryUnload;
-        return CUDA_SUCCESS;
-    }
-
-    if (symbol && strcmp(symbol, "cuLaunchKernel") == 0) {
-        fprintf(stderr, "[HOOK v1] Hijacking cuLaunchKernel pointer assignment!\n");
-        *pfn = (void*)cuLaunchKernel;
-        return CUDA_SUCCESS;
-    }
-
-	if (symbol && strcmp(symbol, "cuLaunchKernelEx") == 0) {
-        fprintf(stderr, "[HOOK v1] Hijacking cuLaunchKernelEx pointer assignment!\n");
-        *pfn = (void*)cuLaunchKernelEx;
-        return CUDA_SUCCESS;
-    }
-
-	if (symbol && strcmp(symbol, "cuGraphLaunch") == 0) {
-        fprintf(stderr, "[HOOK v1] Hijacking cuGraphLaunch pointer assignment!\n");
-        *pfn = (void*)cuGraphLaunch;
-        return CUDA_SUCCESS;
-    }
-
-	if (symbol && strcmp(symbol, "cuLaunchKernel_ptsz") == 0) {
-        fprintf(stderr, "[HOOK v1] Hijacking cuLaunchKernel_ptsz pointer assignment!\n");
-        *pfn = (void*)cuLaunchKernel_ptsz;
-        return CUDA_SUCCESS;
-    }
-
-	if (symbol && strcmp(symbol, "cuLaunchKernelEx_ptsz") == 0) {
-        fprintf(stderr, "[HOOK v1] Hijacking cuLaunchKernelEx_ptsz pointer assignment!\n");
-        *pfn = (void*)cuLaunchKernelEx_ptsz;
-        return CUDA_SUCCESS;
-    }
-
-	if (symbol && strcmp(symbol, "cuLaunchCooperativeKernel") == 0) {
-        fprintf(stderr, "[HOOK v1] Hijacking cuLaunchCooperativeKernel pointer assignment!\n");
-        *pfn = (void*)cuLaunchCooperativeKernel;
-        return CUDA_SUCCESS;
-    }
-
-    // Call the real cuGetProcAddress if it's anything else
-    if (real_cuGetProcAddress == NULL) {
-        if(cu_handle == NULL) cu_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        real_cuGetProcAddress = (cuGetProcAddress_t)dlvsym(RTLD_NEXT, "cuGetProcAddress", "RTLD_NEXT"); 
-        if(!real_cuGetProcAddress) {
-             real_cuGetProcAddress = (cuGetProcAddress_t)real_dlsym(cu_handle, "cuGetProcAddress");
+static void* select_driver_hook(LookupPath path, const char* symbol, void* resolved) {
+    if (!resolved || !symbol) return resolved;
+    for (const HookEntry& entry : driver_hooks) {
+        if (!(entry.paths & path)) continue;
+        if (strcmp(symbol, entry.export_name) != 0 &&
+            (path == Dlsym || strcmp(symbol, entry.query_name) != 0)) continue;
+        if (resolved == memory_driver_symbol(entry.export_name)) {
+            fprintf(stderr, "[HOOK] %s -> %s hook\n", symbol, entry.export_name);
+            return entry.hook;
         }
     }
-    return real_cuGetProcAddress(symbol, pfn, cudaVersion, flags, symbolStatus);
+    return resolved;
 }
 
-CUresult my_cuGetProcAddress_v2(const char* symbol, void** pfn, int cudaVersion, unsigned int flags, void* symbolStatus) {
+CUresult CUDAAPI my_cuGetProcAddress(const char* symbol, void** pfn, int version, cuuint64_t flags) {
+    static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t) =
+        (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t))memory_driver_symbol("cuGetProcAddress");
+    if (!resolve) return CUDA_ERROR_NOT_INITIALIZED;
+    CUresult result = resolve(symbol, pfn, version, flags);
+    if (result == CUDA_SUCCESS && pfn) *pfn = select_driver_hook(ProcV1, symbol, *pfn);
+    return result;
+}
 
-    if (symbol && (strcmp(symbol, "cuMemAlloc") == 0 || strcmp(symbol, "cuMemAlloc_v2") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*))
-                memory_driver_symbol("cuGetProcAddress_v2");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags, (CUdriverProcAddressQueryResult*)symbolStatus);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemAlloc_v2"))
-            *pfn = (void*)cuMemAlloc;
-        return status;
-    }
-
-    if (symbol && (strcmp(symbol, "cuMemAllocHost") == 0 || strcmp(symbol, "cuMemAllocHost_v2") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*))
-                memory_driver_symbol("cuGetProcAddress_v2");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags, (CUdriverProcAddressQueryResult*)symbolStatus);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemAllocHost_v2"))
-            *pfn = (void*)cuMemAllocHost;
-        return status;
-    }
-
-    if (symbol && (strcmp(symbol, "cuMemHostAlloc") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*))
-                memory_driver_symbol("cuGetProcAddress_v2");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags, (CUdriverProcAddressQueryResult*)symbolStatus);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemHostAlloc"))
-            *pfn = (void*)cuMemHostAlloc;
-        return status;
-    }
-
-    if (symbol && (strcmp(symbol, "cuMemFree") == 0 || strcmp(symbol, "cuMemFree_v2") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*))
-                memory_driver_symbol("cuGetProcAddress_v2");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags, (CUdriverProcAddressQueryResult*)symbolStatus);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemFree_v2"))
-            *pfn = (void*)cuMemFree;
-        return status;
-    }
-
-    if (symbol && (strcmp(symbol, "cuMemFreeHost") == 0)) {
-        // Let the driver validate the lookup and select its ABI first.
-        static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*) =
-            (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*))
-                memory_driver_symbol("cuGetProcAddress_v2");
-        if (resolve == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-        CUresult status = resolve(symbol, pfn, cudaVersion, flags, (CUdriverProcAddressQueryResult*)symbolStatus);
-        if (status == CUDA_SUCCESS && pfn && *pfn &&
-            *pfn == memory_driver_symbol("cuMemFreeHost"))
-            *pfn = (void*)cuMemFreeHost;
-        return status;
-    }
-    // fprintf(stderr, "[HOOK v2] Inside cuGetProcAddress_v2 looking for: %s\n", symbol);
-
-    if (symbol && strcmp(symbol, "cuLibraryLoadData") == 0) {
-        fprintf(stderr, "[HOOK v2] Hijacking cuLibraryLoadData pointer assignment!\n");
-        *pfn = (void*)cuLibraryLoadData;
-        return CUDA_SUCCESS;
-    }
-
-    if (symbol && strcmp(symbol, "cuLibraryGetModule") == 0) {
-        fprintf(stderr, "[HOOK v2] Hijacking cuLibraryGetModule pointer assignment!\n");
-        *pfn = (void*)cuLibraryGetModule;
-        return CUDA_SUCCESS;
-    }
-
-    if (symbol && strcmp(symbol, "cuLibraryUnload") == 0) {
-        fprintf(stderr, "[HOOK v2] Hijacking cuLibraryUnload pointer assignment!\n");
-        *pfn = (void*)cuLibraryUnload;
-        return CUDA_SUCCESS;
-    }
-
-    if (symbol && strcmp(symbol, "cuLaunchKernel") == 0) {
-        fprintf(stderr, "[HOOK v2] Hijacking cuLaunchKernel pointer assignment!\n");
-        *pfn = (void*)cuLaunchKernel;
-        return CUDA_SUCCESS;
-    }
-
-    if (symbol && strcmp(symbol, "cuGetProcAddress") == 0) {
-        fprintf(stderr, "[HOOK v2] Hijacking cuGetProcAddress pointer assignment!\n");
-        *pfn = (void*)my_cuGetProcAddress;
-        return CUDA_SUCCESS;
-    }
-
-    // Call the real cuGetProcAddress if it's anything else
-    if (real_cuGetProcAddress_v2 == NULL) {
-        if(cu_handle == NULL) {
-            cu_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-            if(cu_handle == NULL) {
-                // fprintf(stderr, "[HOOK v2] WARNING: cu_handle == NULL\n");
-            }
-        }
-        real_cuGetProcAddress_v2 = (cuGetProcAddress_t)dlvsym(RTLD_NEXT, "cuGetProcAddress_v2", "RTLD_NEXT"); 
-        if(!real_cuGetProcAddress_v2) {
-             real_cuGetProcAddress_v2 = (cuGetProcAddress_t)real_dlsym(cu_handle, "cuGetProcAddress_v2");
-        }
-        if(real_cuGetProcAddress_v2 == NULL) {
-            // fprintf(stderr, "[HOOK v2] WARNING: real_cuGetProcAddress_v2 == NULL\n");
-        }
-    }
-    return real_cuGetProcAddress_v2(symbol, pfn, cudaVersion, flags, symbolStatus);
+CUresult CUDAAPI my_cuGetProcAddress_v2(const char* symbol, void** pfn, int version, cuuint64_t flags,
+                                        CUdriverProcAddressQueryResult* symbolStatus) {
+    static CUresult (CUDAAPI *resolve)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*) =
+        (CUresult (CUDAAPI *)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*))
+            memory_driver_symbol("cuGetProcAddress_v2");
+    if (!resolve) return CUDA_ERROR_NOT_INITIALIZED;
+    CUresult result = resolve(symbol, pfn, version, flags, symbolStatus);
+    if (result == CUDA_SUCCESS && pfn) *pfn = select_driver_hook(ProcV2, symbol, *pfn);
+    return result;
 }
 
 void* dlsym(void* handle, const char* symbol) {
-    // fprintf(stderr, "[HOOK dlsym] dlsym intercepted call for %s.\n", symbol);
-    // Bootstrap the real dlsym using dlvsym to avoid recursion
-    if (real_dlsym == NULL) {
-        real_dlsym = (void* (*)(void*, const char*))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
-        if (real_dlsym == NULL) {
-            real_dlsym = (void* (*)(void*, const char*))dlopen("libdl.so.2", RTLD_NOW); 
+    void* resolved = real_dlsym(handle, symbol);
+    // cudaLaunchKernel belongs to libcudart, outside the driver table.
+    if (resolved && strcmp(symbol, "cudaLaunchKernel") == 0) {
+        void* runtime = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_NOLOAD);
+        if (runtime) {
+            bool matches = resolved == real_dlsym(runtime, symbol);
+            dlclose(runtime);
+            if (matches) return (void*)(PFN_cudaLaunchKernel)&::cudaLaunchKernel;
         }
     }
-
-
-    if (symbol && strcmp(symbol, "cuMemAlloc_v2") == 0) {
-        void* resolved = real_dlsym(handle, symbol);
-        if (resolved && resolved == memory_driver_symbol("cuMemAlloc_v2"))
-            return (void*)cuMemAlloc;
-        return resolved;
-    }
-
-    if (symbol && strcmp(symbol, "cuMemAllocHost_v2") == 0) {
-        void* resolved = real_dlsym(handle, symbol);
-        if (resolved && resolved == memory_driver_symbol("cuMemAllocHost_v2"))
-            return (void*)cuMemAllocHost;
-        return resolved;
-    }
-
-    if (symbol && strcmp(symbol, "cuMemHostAlloc") == 0) {
-        void* resolved = real_dlsym(handle, symbol);
-        if (resolved && resolved == memory_driver_symbol("cuMemHostAlloc"))
-            return (void*)cuMemHostAlloc;
-        return resolved;
-    }
-
-    if (symbol && strcmp(symbol, "cuMemFree_v2") == 0) {
-        void* resolved = real_dlsym(handle, symbol);
-        if (resolved && resolved == memory_driver_symbol("cuMemFree_v2"))
-            return (void*)cuMemFree;
-        return resolved;
-    }
-
-    if (symbol && strcmp(symbol, "cuMemFreeHost") == 0) {
-        void* resolved = real_dlsym(handle, symbol);
-        if (resolved && resolved == memory_driver_symbol("cuMemFreeHost"))
-            return (void*)cuMemFreeHost;
-        return resolved;
-    }
-
-    // CRUCIAL: Intercept libcudart trying to look up cuGetProcAddress
-    if (symbol && (strcmp(symbol, "cuGetProcAddress") == 0)) {
-        fprintf(stderr, "[HOOK dlsym] dlsym intercepted call for %s! Returning our hook.\n", symbol);
-        
-        // Save the real function pointer from the requested handle before we fake the return
-        real_cuGetProcAddress = (cuGetProcAddress_t)real_dlsym(handle, symbol);
-        
-        return (void*)my_cuGetProcAddress;
-    }
-
-    if (symbol && (strcmp(symbol, "cuGetProcAddress_v2") == 0)) {
-        fprintf(stderr, "[HOOK dlsym] dlsym intercepted call for %s! Returning our hook.\n", symbol);
-        
-        // Save the real function pointer from the requested handle before we fake the return
-        real_cuGetProcAddress_v2 = (cuGetProcAddress_t)real_dlsym(handle, symbol);
-        
-        return (void*)my_cuGetProcAddress_v2;
-    }
-
-	/* 
-		cuLaunchKernel-style dlsym() is needed because cublas finds cuLaunchKernel() using dlsym().
-	*/
-	if (symbol && (strcmp(symbol, "cuLaunchKernel") == 0)) {
-        fprintf(stderr, "[HOOK dlsym] dlsym intercepted call for %s! Returning our hook.\n", symbol);
-        return (void*)cuLaunchKernel;
-    }
-	if (symbol && (strcmp(symbol, "cudaLaunchKernel") == 0)) {
-        fprintf(stderr, "[HOOK dlsym] dlsym intercepted call for %s! Returning our hook.\n", symbol);
-		PFN_cudaLaunchKernel target_func = &::cudaLaunchKernel; 
-        return (void*)target_func;
-    }
-
-    /*
-        cuDNN resolves cuLibraryUnload through dlsym()??
-    */
-    if (symbol && (strcmp(symbol, "cuLibraryUnload") == 0)) {
-        fprintf(stderr, "[HOOK dlsym] dlsym intercepted call for %s! Returning our hook.\n", symbol);
-        return (void*)cuLibraryUnload;
-    }
-
-    return real_dlsym(handle, symbol);
+    return select_driver_hook(Dlsym, symbol, resolved);
 }
 
 }
