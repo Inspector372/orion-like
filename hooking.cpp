@@ -804,6 +804,91 @@ CUresult cuLibraryUnload(CUlibrary library) {
     pthread_mutex_unlock(context_sync_mutex_thr);
     return result;
 }
+/*
+    Stream operation APIs.
+    Each cuStreamCreate() always makes a queue and associated stream.
+    Job submitted to the queue is going to the associated stream.
+
+    Graph APIs(cuStreamBeginCapture, ...) are not included here.
+*/
+/*
+CUresult cuStreamAddCallback (CUstream hStream, CUstreamCallback callback, void* userData, unsigned int flags)
+CUresult cuStreamAttachMemAsync (CUstream hStream, CUdeviceptr dptr, size_t length, unsigned int flags)
+CUresult cuStreamCopyAttributes ( CUstream dst, CUstream src )
+CUresult cuStreamGetAttribute ( CUstream hStream, CUstreamAttrID attr, CUstreamAttrValue* value_out )
+cuStreamGetCtx ( CUstream hStream, CUcontext* pctx )
+cuStreamGetCtx_v2 ( CUstream hStream, CUcontext* pCtx, CUgreenCtx* pGreenCtx )
+cuStreamGetDevice ( CUstream hStream, CUdevice* device )
+cuStreamGetFlags ( CUstream hStream, unsigned int* flags )
+cuStreamGetId ( CUstream hStream, unsigned long long* streamId )
+cuStreamGetPriority ( CUstream hStream, int* priority )
+CUresult cuStreamSetAttribute ( CUstream hStream, CUstreamAttrID attr, const CUstreamAttrValue* value )
+
+*/
+
+/*
+CUresult cuStreamCreate(CUstream* phStream, unsigned int Flags) {
+
+}
+
+CUresult cuStreamCreateWithPriority(CUstream* phStream, unsigned int flags, int priority) {
+
+}
+
+CUresult cuStreamDestroy(CUstream hStream) {
+
+}
+
+CUresult cuStreamQuery(CUstream hStream) {
+
+}
+
+CUresult cuStreamSynchronize(CUstream hStream) {
+
+}
+
+CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
+
+
+}
+*/
+
+/*
+    Event management APIs.
+
+*/
+/*
+CUresult cuEventElapsedTime ( float* pMilliseconds, CUevent hStart, CUevent hEnd )
+CUresult cuEventElapsedTime_v2 ( float* pMilliseconds, CUevent hStart, CUevent hEnd )
+*/
+
+/*
+CUresult cuEventCreate(CUevent* phEvent, unsigned int  Flags) {
+
+}
+
+CUresult cuEventDestroy(CUevent hEvent) {
+
+}
+
+CUresult cuEventQuery(CUevent hEvent) {
+
+}
+
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+
+}
+
+CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int  flags) {
+
+
+}
+
+CUresult cuEventSynchronize(CUevent hEvent) {
+
+
+}
+*/
 
 /*
 	cuGetProcAddress is ACTUALLY where we redirect driver APIs.
