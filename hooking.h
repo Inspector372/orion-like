@@ -145,3 +145,11 @@ typedef struct queue_record {
 	enum record_type type;
 	union record_data data;
 } queue_record;
+
+
+
+typedef struct launch_queue {
+	cuStream inner_stream;
+	queue<queue_record>* work_queue;
+	pthread_mutex_t* work_queue_mutex;
+} launch_queue;

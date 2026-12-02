@@ -62,13 +62,14 @@ bool no_hook = true;
 pthread_t* thread_ids;
 
 /* 
-	Work queue, which corresponds to the 'stream'.
-    Each time the client creates a stream, a work queue is newly created.
-    Non-stream operations go to the default queue.
-*/
-queue<queue_record>** work_queue;
-pthread_mutex_t** work_queue_mutex;
+	default queue, which corresponds to the 'default stream'.
+    created only one for threads.
 
+*/
+queue<queue_record>** default_queue;
+pthread_mutex_t** default_queue_mutex;
+
+;
 
 /*
 	function that loads the real instance of dlsym().
@@ -145,7 +146,7 @@ static void* memory_driver_symbol(const char* symbol) {
 
 static int memory_client_idx() {
     // Startup, scheduler and unregistered threads must not self-enqueue.
-    if (no_hook || !thread_ids || !work_queue || !work_queue_mutex) return -1;
+    if (no_hook || !thread_ids || !default_queue || !default_queue_mutex) return -1;
     for (int i = 0; i < THREAD_NUM; ++i)
         if (pthread_equal(pthread_self(), thread_ids[i])) return i;
     return -1;
@@ -166,11 +167,11 @@ CUresult CUDAAPI cuMemAlloc(CUdeviceptr* dptr, size_t bytesize) {
     new_record_data.r_cuMemAlloc = new_record;
     queue_record new_qrecord = {RECORD_CUMEMALLOC, new_record_data};
 
-    pthread_mutex_lock(work_queue_mutex[idx]);
-    work_queue[idx]->push(new_qrecord);
-    pthread_mutex_unlock(work_queue_mutex[idx]);
+    pthread_mutex_lock(default_queue_mutex[idx]);
+    default_queue[idx]->push(new_qrecord);
+    pthread_mutex_unlock(default_queue_mutex[idx]);
 
-    block(idx, work_queue_mutex, work_queue);
+    block(idx, default_queue_mutex, default_queue);
     return status;
 }
 
@@ -188,11 +189,11 @@ CUresult CUDAAPI cuMemAllocHost(void** pp, size_t bytesize) {
     new_record_data.r_cuMemAllocHost = new_record;
     queue_record new_qrecord = {RECORD_CUMEMALLOCHOST, new_record_data};
 
-    pthread_mutex_lock(work_queue_mutex[idx]);
-    work_queue[idx]->push(new_qrecord);
-    pthread_mutex_unlock(work_queue_mutex[idx]);
+    pthread_mutex_lock(default_queue_mutex[idx]);
+    default_queue[idx]->push(new_qrecord);
+    pthread_mutex_unlock(default_queue_mutex[idx]);
 
-    block(idx, work_queue_mutex, work_queue);
+    block(idx, default_queue_mutex, default_queue);
     return status;
 }
 
@@ -210,11 +211,11 @@ CUresult CUDAAPI cuMemHostAlloc(void** pp, size_t bytesize, unsigned int flags) 
     new_record_data.r_cuMemHostAlloc = new_record;
     queue_record new_qrecord = {RECORD_CUMEMHOSTALLOC, new_record_data};
 
-    pthread_mutex_lock(work_queue_mutex[idx]);
-    work_queue[idx]->push(new_qrecord);
-    pthread_mutex_unlock(work_queue_mutex[idx]);
+    pthread_mutex_lock(default_queue_mutex[idx]);
+    default_queue[idx]->push(new_qrecord);
+    pthread_mutex_unlock(default_queue_mutex[idx]);
 
-    block(idx, work_queue_mutex, work_queue);
+    block(idx, default_queue_mutex, default_queue);
     return status;
 }
 
@@ -232,11 +233,11 @@ CUresult CUDAAPI cuMemFree(CUdeviceptr dptr) {
     new_record_data.r_cuMemFree = new_record;
     queue_record new_qrecord = {RECORD_CUMEMFREE, new_record_data};
 
-    pthread_mutex_lock(work_queue_mutex[idx]);
-    work_queue[idx]->push(new_qrecord);
-    pthread_mutex_unlock(work_queue_mutex[idx]);
+    pthread_mutex_lock(default_queue_mutex[idx]);
+    default_queue[idx]->push(new_qrecord);
+    pthread_mutex_unlock(default_queue_mutex[idx]);
 
-    block(idx, work_queue_mutex, work_queue);
+    block(idx, default_queue_mutex, default_queue);
     return status;
 }
 
@@ -254,11 +255,11 @@ CUresult CUDAAPI cuMemFreeHost(void* p) {
     new_record_data.r_cuMemFreeHost = new_record;
     queue_record new_qrecord = {RECORD_CUMEMFREEHOST, new_record_data};
 
-    pthread_mutex_lock(work_queue_mutex[idx]);
-    work_queue[idx]->push(new_qrecord);
-    pthread_mutex_unlock(work_queue_mutex[idx]);
+    pthread_mutex_lock(default_queue_mutex[idx]);
+    default_queue[idx]->push(new_qrecord);
+    pthread_mutex_unlock(default_queue_mutex[idx]);
 
-    block(idx, work_queue_mutex, work_queue);
+    block(idx, default_queue_mutex, default_queue);
     return status;
 }
 
@@ -266,7 +267,7 @@ CUresult CUDAAPI cuMemFreeHost(void* p) {
 /*
 	*exact* behavior of cudaDeviceSynchronize() need to be inspected.
 
-	For now, it creates a cudaevent, attaches in work_queue.
+	For now, it creates a cudaevent, attaches in default_queue.
 	and wait until it gets scheduled and eventually finished.
 */
 cudaError_t cudaDeviceSynchronize(void) {
@@ -281,11 +282,11 @@ cudaError_t cudaDeviceSynchronize(void) {
 	new_record_data.r_cudaEvent = new_record;
 	queue_record new_qrecord = {RECORD_CUDAEVENT, new_record_data};
 
-	pthread_mutex_lock(work_queue_mutex[idx]);
-	work_queue[idx]->push(new_qrecord);
-	pthread_mutex_unlock(work_queue_mutex[idx]);
+	pthread_mutex_lock(default_queue_mutex[idx]);
+	default_queue[idx]->push(new_qrecord);
+	pthread_mutex_unlock(default_queue_mutex[idx]);
 	
-	block(idx, work_queue_mutex, work_queue);
+	block(idx, default_queue_mutex, default_queue);
 	cudaEventSynchronize(event);
 
 	cudaEventDestroy(event);
@@ -315,7 +316,7 @@ cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void
     // pthread_mutex_unlock(context_sync_mutex_thr);
 	cudaLaunchKernel_launched[idx] = false;
 	// fprintf(stderr, "[cudaHook] block-start from %d!\n", idx);
-	block(idx, work_queue_mutex, work_queue);
+	block(idx, default_queue_mutex, default_queue);
 	// fprintf(stderr, "[cudaHook] block-end from %d!\n", idx);
 	
 	return err;
@@ -348,32 +349,32 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDi
 	CUresult err = CUDA_SUCCESS;
 	record_cuLaunchKernel new_record;
 	
-	assert(work_queue_mutex != NULL);
-	assert(work_queue != NULL);
+	assert(default_queue_mutex != NULL);
+	assert(default_queue != NULL);
 
 	new_record = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams, extra, 0, atom_size};
 	union record_data new_record_data;
 	new_record_data.r_cuLaunchKernel = new_record;
 	queue_record new_qrecord = {RECORD_CULAUNCHKERNEL, new_record_data};
 
-	pthread_mutex_lock(work_queue_mutex[idx]);
+	pthread_mutex_lock(default_queue_mutex[idx]);
 	// Atomization.
 	for(int i=0; i<atom_num; i++) {
         if(NO_WRAPPER == 1) {
-            work_queue[idx]->push(new_qrecord);
+            default_queue[idx]->push(new_qrecord);
             break;
         }
-		work_queue[idx]->push(new_qrecord);
+		default_queue[idx]->push(new_qrecord);
 		new_qrecord.data.r_cuLaunchKernel.lidx += atom_size;
 		new_qrecord.data.r_cuLaunchKernel.hidx += atom_size;
 	}
 	
 
-	pthread_mutex_unlock(work_queue_mutex[idx]);
+	pthread_mutex_unlock(default_queue_mutex[idx]);
 	
 	if(!cudaLaunchKernel_launched[idx]) {
 		fprintf(stderr, "[cuHook] block-start from %d!\n", idx);
-		block(idx, work_queue_mutex, work_queue);
+		block(idx, default_queue_mutex, default_queue);
 		fprintf(stderr, "[cuHook] block-end from %d!\n", idx);
 	}
 
@@ -412,8 +413,8 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** ker
 	CUresult err = CUDA_SUCCESS;
 	record_cuLaunchKernelEx new_record;
 	
-	assert(work_queue_mutex != NULL);
-	assert(work_queue != NULL);
+	assert(default_queue_mutex != NULL);
+	assert(default_queue != NULL);
 
 	new_record = {new_config, f, kernelParams, extra, 0, atom_size};
 	union record_data new_record_data;
@@ -421,24 +422,24 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** ker
 	queue_record new_qrecord = {RECORD_CULAUNCHKERNELEX, new_record_data};
 
 
-	pthread_mutex_lock(work_queue_mutex[idx]);
+	pthread_mutex_lock(default_queue_mutex[idx]);
 	// Atomization.
 	for(int i=0; i<atom_num; i++) {
         if(NO_WRAPPER == 1) {
-            work_queue[idx]->push(new_qrecord);
+            default_queue[idx]->push(new_qrecord);
             break;
         }
-		work_queue[idx]->push(new_qrecord);
+		default_queue[idx]->push(new_qrecord);
 		new_qrecord.data.r_cuLaunchKernelEx.lidx += atom_size;
 		new_qrecord.data.r_cuLaunchKernelEx.hidx += atom_size;
 	}
 	
 
-	pthread_mutex_unlock(work_queue_mutex[idx]);
+	pthread_mutex_unlock(default_queue_mutex[idx]);
 	
 	if(!cudaLaunchKernel_launched[idx]) {
 		fprintf(stderr, "[cuExHook] block-start from %d!\n", idx);
-		block(idx, work_queue_mutex, work_queue);
+		block(idx, default_queue_mutex, default_queue);
 		fprintf(stderr, "[cuExHook] block-end from %d!\n", idx);
 	}
 
@@ -513,8 +514,8 @@ cudaError_t cudaMemset(void* devPtr, int value, size_t count) {
     }
 	fprintf(stderr, "[cudaMemsetHook] hooked from %d!\n", idx);
 
-	assert(work_queue_mutex != NULL);
-	assert(work_queue != NULL);
+	assert(default_queue_mutex != NULL);
+	assert(default_queue != NULL);
 
 	record_cudaMemset new_record;
 	new_record = {devPtr, value, count};
@@ -522,12 +523,12 @@ cudaError_t cudaMemset(void* devPtr, int value, size_t count) {
 	new_record_data.r_cudaMemset = new_record;
 	queue_record new_qrecord = {RECORD_CUDAMEMSET, new_record_data};
 
-	pthread_mutex_lock(work_queue_mutex[idx]);
-	work_queue[idx]->push(new_qrecord);
-	pthread_mutex_unlock(work_queue_mutex[idx]);
+	pthread_mutex_lock(default_queue_mutex[idx]);
+	default_queue[idx]->push(new_qrecord);
+	pthread_mutex_unlock(default_queue_mutex[idx]);
 	
 	fprintf(stderr, "[cudaMemsetHook] blocking from %d!\n", idx);
-	block(idx, work_queue_mutex, work_queue);
+	block(idx, default_queue_mutex, default_queue);
 	fprintf(stderr, "[cudaMemsetHook] unblocking from %d!\n", idx);
 
 	return cudaSuccess;
@@ -544,8 +545,8 @@ cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t 
     }
 	fprintf(stderr, "[cudaMemsetAsyncHook] hooked from %d!\n", idx);
 
-	assert(work_queue_mutex != NULL);
-	assert(work_queue != NULL);
+	assert(default_queue_mutex != NULL);
+	assert(default_queue != NULL);
 
 	record_cudaMemsetAsync new_record;
 	new_record = {devPtr, value, count, stream};
@@ -553,9 +554,9 @@ cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t 
 	new_record_data.r_cudaMemsetAsync = new_record;
 	queue_record new_qrecord = {RECORD_CUDAMEMSETASYNC, new_record_data};
 
-	pthread_mutex_lock(work_queue_mutex[idx]);
-	work_queue[idx]->push(new_qrecord);
-	pthread_mutex_unlock(work_queue_mutex[idx]);
+	pthread_mutex_lock(default_queue_mutex[idx]);
+	default_queue[idx]->push(new_qrecord);
+	pthread_mutex_unlock(default_queue_mutex[idx]);
 	
 	// Async is not blocking 'at user level', so no block here.
 	// but it's certainly blocking 'at OS level'.
@@ -573,8 +574,8 @@ cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind 
     }
 	fprintf(stderr, "[cudaMemcpyHook] hooked from %d!\n", idx);
 
-	assert(work_queue_mutex != NULL);
-	assert(work_queue != NULL);
+	assert(default_queue_mutex != NULL);
+	assert(default_queue != NULL);
 
 	record_cudaMemcpy new_record;
 	new_record = {dst, src, count, kind};
@@ -582,12 +583,12 @@ cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind 
 	new_record_data.r_cudaMemcpy = new_record;
 	queue_record new_qrecord = {RECORD_CUDAMEMCPY, new_record_data};
 
-	pthread_mutex_lock(work_queue_mutex[idx]);
-	work_queue[idx]->push(new_qrecord);
-	pthread_mutex_unlock(work_queue_mutex[idx]);
+	pthread_mutex_lock(default_queue_mutex[idx]);
+	default_queue[idx]->push(new_qrecord);
+	pthread_mutex_unlock(default_queue_mutex[idx]);
 	
 	fprintf(stderr, "[cudaMemcpyHook] blocking from %d!\n", idx);
-	block(idx, work_queue_mutex, work_queue);
+	block(idx, default_queue_mutex, default_queue);
 	fprintf(stderr, "[cudaMemcpyHook] unblocking from %d!\n", idx);
 
 	return cudaSuccess;
@@ -604,8 +605,8 @@ cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpy
     }
 	fprintf(stderr, "[cudaMemcpyAsyncHook] hooked from %d!\n", idx);
 
-	assert(work_queue_mutex != NULL);
-	assert(work_queue != NULL);
+	assert(default_queue_mutex != NULL);
+	assert(default_queue != NULL);
 
 	record_cudaMemcpyAsync new_record;
 	new_record = {dst, src, count, kind, stream};
@@ -613,12 +614,12 @@ cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpy
 	new_record_data.r_cudaMemcpyAsync = new_record;
 	queue_record new_qrecord = {RECORD_CUDAMEMCPYASYNC, new_record_data};
 
-	pthread_mutex_lock(work_queue_mutex[idx]);
-	work_queue[idx]->push(new_qrecord);
-	pthread_mutex_unlock(work_queue_mutex[idx]);
+	pthread_mutex_lock(default_queue_mutex[idx]);
+	default_queue[idx]->push(new_qrecord);
+	pthread_mutex_unlock(default_queue_mutex[idx]);
 	
     fprintf(stderr, "[cudaMemcpyAsyncHook] blocking from %d!\n", idx);
-	block(idx, work_queue_mutex, work_queue);
+	block(idx, default_queue_mutex, default_queue);
 	fprintf(stderr, "[cudaMemcpyAsyncHook] unblocking from %d!\n", idx);
 
 	return cudaSuccess;
@@ -639,12 +640,12 @@ cudaError_t CUDARTAPI cudaMalloc(void** devPtr, size_t size) {
     data.r_cudaMalloc = {devPtr, size, &status};
     queue_record record = {RECORD_CUDAMALLOC, data};
 
-    pthread_mutex_lock(work_queue_mutex[idx]);
-    work_queue[idx]->push(record);
-    pthread_mutex_unlock(work_queue_mutex[idx]);
+    pthread_mutex_lock(default_queue_mutex[idx]);
+    default_queue[idx]->push(record);
+    pthread_mutex_unlock(default_queue_mutex[idx]);
 
     // The caller needs both the pointer and the allocation status before returning.
-    block(idx, work_queue_mutex, work_queue);
+    block(idx, default_queue_mutex, default_queue);
     return status;
 }
 
@@ -661,11 +662,11 @@ cudaError_t CUDARTAPI cudaMallocAsync(void** devPtr, size_t size, cudaStream_t s
     data.r_cudaMallocAsync = {devPtr, size, stream};
     queue_record record = {RECORD_CUDAMALLOCASYNC, data};
 
-    pthread_mutex_lock(work_queue_mutex[idx]);
-    work_queue[idx]->push(record);
-    pthread_mutex_unlock(work_queue_mutex[idx]);
+    pthread_mutex_lock(default_queue_mutex[idx]);
+    default_queue[idx]->push(record);
+    pthread_mutex_unlock(default_queue_mutex[idx]);
 
-    block(idx, work_queue_mutex, work_queue);
+    block(idx, default_queue_mutex, default_queue);
     return cudaSuccess;
 }
 
@@ -720,6 +721,9 @@ CUresult cuLibraryUnload(CUlibrary library) {
     Graph APIs(cuStreamBeginCapture, ...) are not included here.
 */
 /*
+
+Deferred Stream Operation APIs. Later.
+
 CUresult cuStreamAddCallback (CUstream hStream, CUstreamCallback callback, void* userData, unsigned int flags)
 CUresult cuStreamAttachMemAsync (CUstream hStream, CUdeviceptr dptr, size_t length, unsigned int flags)
 CUresult cuStreamCopyAttributes ( CUstream dst, CUstream src )
@@ -734,6 +738,31 @@ CUresult cuStreamSetAttribute ( CUstream hStream, CUstreamAttrID attr, const CUs
 
 */
 
+/*
+    Essential Stream APIs that need to be implemented.
+
+    To reduce discrepancy between actual cuda API and hooked API,
+    and minimize overhead of putting another layer of virtualization using other record of cuEvent,
+    we use this approach:
+    1. cuStreamCreate() queues STREAM_CREATE[client_idx, Flags] on operation queue.
+    2. blocks until the scheduler has finished the STREAM_CREATE operation.
+    3. scheduler receives STREAM_CREATE[client_idx, Flags].
+    4. scheduler allocates a launch queue in static launch queue array, at T'th slot.
+        launch queue calls real_cuStreamCreate() to create inner stream.
+    (5. scheduler picks a random number pseudo_stream, and makes a mapping structure pseudo_stream -> T.)
+    5. scheduler picks pseudo_stream = T.
+    6. scheduler wakes up the thread and give the value T.
+    7. client sets *phStream = T and return.
+
+    scheduler feeds the launch queue entry into the inner_stream only.
+
+    cuStreamQuery() checks both launch queue and inner stream.
+    cuStreamSynchronize() checks the launch queue, waits until it's empty, then it calls real_cuStreamSynchronize() on inner stream.
+    cuStreamWaitEvent(): On inspect.
+    cuEventCreate(), cuEventDestroy() works same.
+    cuEventRecord(): On inspect.
+    cuEventSynchronize(): On inspect.
+*/
 /*
 CUresult cuStreamCreate(CUstream* phStream, unsigned int Flags) {
 
@@ -761,14 +790,21 @@ CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
 }
 */
 
+
 /*
     Event management APIs.
 
 */
 /*
+Deferred Event APIs. Later.
+
 CUresult cuEventElapsedTime ( float* pMilliseconds, CUevent hStart, CUevent hEnd )
 CUresult cuEventElapsedTime_v2 ( float* pMilliseconds, CUevent hStart, CUevent hEnd )
 */
+
+/*
+    Essential Event APIs that need to be implemented.
+*/ 
 
 /*
 CUresult cuEventCreate(CUevent* phEvent, unsigned int  Flags) {

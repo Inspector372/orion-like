@@ -60,8 +60,8 @@ void* klib;
 /*
 	Kernel Queue.
 */
-queue<queue_record>** work_queue;
-pthread_mutex_t** work_queue_mutex;
+queue<queue_record>** default_queue;
+pthread_mutex_t** default_queue_mutex;
 
 /*	
 	Clients wait until registration and scheduler setup are complete.
@@ -104,7 +104,7 @@ void hash_insert(uint64_t key, AtomMetaData value) {
 	if(key == 0) {
 		fprintf(stderr, "hash_insert: trying to insert a null key. returning.\n");
 	}
-	/* Problem: This can be INSIDE work_queue_mutex critical section, which will cause deadlock */
+	/* Problem: This can be INSIDE default_queue_mutex critical section, which will cause deadlock */
 	table_insert(key, value);
 }
 
@@ -181,20 +181,20 @@ void variables_setup() {
 	klib = dlopen("./hooking.so", RTLD_NOW | RTLD_GLOBAL);
 
 	// 1. queue for each thread.
-	queue<queue_record>*** work_queue_ptr = (queue<queue_record>***)dlsym(klib, "work_queue");
-	*work_queue_ptr = (queue<queue_record>**)malloc(THREAD_NUM * sizeof(queue<queue_record>*));
-	work_queue = *work_queue_ptr;
+	queue<queue_record>*** default_queue_ptr = (queue<queue_record>***)dlsym(klib, "default_queue");
+	*default_queue_ptr = (queue<queue_record>**)malloc(THREAD_NUM * sizeof(queue<queue_record>*));
+	default_queue = *default_queue_ptr;
 	for (int i = 0; i < THREAD_NUM; i++) {
-		(*work_queue_ptr)[i] = new queue<queue_record>();
+		(*default_queue_ptr)[i] = new queue<queue_record>();
 	}
 
 	// 2. mutexes for queues.
-	pthread_mutex_t*** mutex_ptr = (pthread_mutex_t***)dlsym(klib, "work_queue_mutex");
+	pthread_mutex_t*** mutex_ptr = (pthread_mutex_t***)dlsym(klib, "default_queue_mutex");
 	*mutex_ptr = (pthread_mutex_t**)malloc(THREAD_NUM * sizeof(pthread_mutex_t*));
-	work_queue_mutex = *mutex_ptr;
+	default_queue_mutex = *mutex_ptr;
 	for (int i = 0; i < THREAD_NUM; i++) {
-		work_queue_mutex[i] = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
-		pthread_mutex_init(work_queue_mutex[i], NULL);
+		default_queue_mutex[i] = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+		pthread_mutex_init(default_queue_mutex[i], NULL);
 	}
 
 
@@ -333,19 +333,19 @@ void* scheduler(void* scarg) {
         if (clients_done.load() == THREAD_NUM) {
             bool empty = true;
             for (int i = 0; i < THREAD_NUM; ++i) {
-                pthread_mutex_lock(work_queue_mutex[i]);
-                empty &= work_queue[i]->empty();
-                pthread_mutex_unlock(work_queue_mutex[i]);
+                pthread_mutex_lock(default_queue_mutex[i]);
+                empty &= default_queue[i]->empty();
+                pthread_mutex_unlock(default_queue_mutex[i]);
             }
             if (empty) return nullptr;
         }
 		// pop one from queue, and assign.
-		pthread_mutex_lock(work_queue_mutex[turn]);
-		if(!(*work_queue[turn]).empty()) {
+		pthread_mutex_lock(default_queue_mutex[turn]);
+		if(!(*default_queue[turn]).empty()) {
 			// We should delay popping until the end of the execution,
 			// otherwise the client will proceed and may invaildate some arguments.
-			queue_record qrecord = (*work_queue[turn]).front();
-			pthread_mutex_unlock(work_queue_mutex[turn]);
+			queue_record qrecord = (*default_queue[turn]).front();
+			pthread_mutex_unlock(default_queue_mutex[turn]);
 
 			switch(qrecord.type) {
 
@@ -518,13 +518,13 @@ void* scheduler(void* scarg) {
 				fprintf(stderr, "Error: unknown record type\n");
                     std::exit(EXIT_FAILURE);
 			}
-			pthread_mutex_lock(work_queue_mutex[turn]);
-			(*work_queue[turn]).pop();
-			pthread_mutex_unlock(work_queue_mutex[turn]);
+			pthread_mutex_lock(default_queue_mutex[turn]);
+			(*default_queue[turn]).pop();
+			pthread_mutex_unlock(default_queue_mutex[turn]);
 
 
 		} else {
-			pthread_mutex_unlock(work_queue_mutex[turn]);
+			pthread_mutex_unlock(default_queue_mutex[turn]);
 		}
 		turn = (turn + 1) % THREAD_NUM;
 	}
