@@ -204,9 +204,6 @@ void variables_setup() {
 	// 5. Setup metadata table.
 	setup_metadata();
 
-	// 6. wrapper handle.
-	CUfunction* wrapper_handle_hook_ptr = (CUfunction*)dlsym(klib, "wrapper_handle_hook");
-	*wrapper_handle_hook_ptr = wrapper_handle;
 
 	// 7. mutex for context synchronization.
 	context_sync_mutex = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));

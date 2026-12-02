@@ -22,9 +22,10 @@
 											However, when events and syncrhonizations are involved, we need to hook events.
 											Will be implemented later after all basic operations are done.
 	
-	Cooperative Launch: 					Later.
+	Cooperative Launch: 					LithOS mentioned that we need to turn off atomization for here.
+                                            Will be implemented later.
 
-	Graph Management:						Later.
+	Graph Management:						Will be implemented later.
 
 	
 */
@@ -51,9 +52,13 @@ typedef cudaError_t (*PFN_cudaLaunchKernel)(
 
 using namespace std;
 
+/* libcuda.so.1 handle */
+void* cu_handle = NULL;
+
 /* switch variable for no-hook launches(for initial launches) */
 bool no_hook = true;
 
+/* id of clients. */
 pthread_t* thread_ids;
 
 /* 
@@ -66,50 +71,18 @@ pthread_mutex_t** work_queue_mutex;
 
 
 /*
-	Real instances of cuda APIs.
-*/
-cudaError_t (*real_cudaMemset)(void* devPtr, int value, size_t count) = NULL;
-cudaError_t (*real_cudaMemsetAsync)(void* devPtr, int value, size_t count, cudaStream_t stream) = NULL;
-cudaError_t (*real_cudaMemcpy)(void* dst, const void* src, size_t count, cudaMemcpyKind kind) = NULL;
-cudaError_t (*real_cudaMemcpyAsync)(void* dst, const void* src, size_t count, cudaMemcpyKind kind, cudaStream_t stream) = NULL;
-
-cudaError_t (*real_cudaLaunchKernel)(const void*, dim3, dim3, void**, size_t, cudaStream_t) = NULL;
-CUresult (*real_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) = NULL;
-CUresult (*real_cuLaunchKernelEx)(const CUlaunchConfig* config, CUfunction f, void** kernelParams, void** extra) = NULL;
-CUresult (*real_cuLaunchKernel_ptsz)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) = NULL;
-CUresult (*real_cuLaunchKernelEx_ptsz)(const CUlaunchConfig* config, CUfunction f, void** kernelParams, void** extra) = NULL;
-CUresult (*real_cuGraphLaunch)(CUgraphExec hGraphExec, CUstream hStream) = NULL;
-CUresult (*real_cuLaunchCooperativeKernel)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**) = NULL;
-
-/*
-    APIs that need *context synchronization*.
-    running of these API blocks every kernel launch, and they need to wait until all works are completed.
-    it's never invoked before one cycle of kernel: kernel-metadata insert-metadata check is finished.
-*/
-CUresult (*real_cuLibraryGetModule)(CUmodule*, CUlibrary) = NULL;
-CUresult (*real_cuLibraryLoadData)(CUlibrary*, const void*, CUjit_option*, void**, unsigned int, CUlibraryOption*, void**, unsigned int) = NULL;
-CUresult (*real_cuLibraryUnload)(CUlibrary) = NULL;
-
-/*
-	Real instance of dlsym().
+	function that loads the real instance of dlsym().
 */
 static void* real_dlsym(void* handle, const char* symbol) {
     static void* (*lookup)(void*, const char*) =
         (void* (*)(void*, const char*))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
     return lookup ? lookup(handle, symbol) : NULL;
 }
-void* cu_handle = NULL;
-
 
 /*
 	variable for identifying if current launch is from cudaLaunchKernel(), or separate mechanism
 */
 bool cudaLaunchKernel_launched[THREAD_NUM];
-
-/*
-    variable of wrapper_handle to be used here...?
-*/
-CUfunction wrapper_handle_hook;
 
 /*
     Context synchronization mutex.
@@ -327,17 +300,12 @@ cudaError_t cudaDeviceSynchronize(void) {
 */
 
 cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem, cudaStream_t stream) {
-	if (real_cudaLaunchKernel == NULL) {
-        real_cudaLaunchKernel = (cudaError_t (*)(const void*, dim3, dim3, void**, size_t, cudaStream_t))real_dlsym(RTLD_NEXT, "cudaLaunchKernel");
-        if(real_cudaLaunchKernel == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cudaLaunchKernel == NULL\n");
-        }
-    }
-	if(no_hook) {
-		return real_cudaLaunchKernel(func, gridDim, blockDim, args, sharedMem, stream);
-	}
-	int idx = memory_client_idx();
-    if(idx == -1) {
+
+    int idx = memory_client_idx();
+    static cudaError_t (CUDARTAPI *real_cudaLaunchKernel)(const void*, dim3, dim3, void**, size_t, cudaStream_t) =
+            (cudaError_t (CUDARTAPI *)(const void*, dim3, dim3, void**, size_t, cudaStream_t))real_dlsym(RTLD_NEXT, "cudaLaunchKernel");
+    if (!real_cudaLaunchKernel) return cudaErrorInitializationError;
+    if (no_hook || idx < 0) {
         return real_cudaLaunchKernel(func, gridDim, blockDim, args, sharedMem, stream);
     }
 	// fprintf(stderr, "[cudaHook] caught call from %d!\n", idx);
@@ -356,28 +324,13 @@ cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void
 CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ, 
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ, 
                         unsigned int sharedMemBytes, CUstream hStream, void** kernelParams, void** extra) {
-    if (real_cuLaunchKernel == NULL) {
-        if(cu_handle == NULL) cu_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        real_cuLaunchKernel = (CUresult (*)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**))real_dlsym(cu_handle, "cuLaunchKernel");
-        if(real_cuLaunchKernel == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchKernel == NULL\n");
-        }
-        if(real_cuLaunchKernel == cuLaunchKernel) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchKernel == cuLaunchKernel\n");
-        }
-    }
 
-	if(no_hook) {
-		// immediately run the kernel.
-		fprintf(stderr, "[cuHook] no-hook launch of %p\n", f);
-		return real_cuLaunchKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams, extra);
-	}
+    static CUresult (CUDAAPI *real_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) =
+        (CUresult (CUDAAPI *)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**))memory_driver_symbol("cuLaunchKernel");
+    if (real_cuLaunchKernel == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0 || no_hook) return real_cuLaunchKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams, extra);
 
-	int idx = memory_client_idx();
-    if(idx == -1) {
-        // fprintf(stderr, "Warning: launch from non-client, maybe scheduler?\n");
-        return real_cuLaunchKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams, extra);
-    }
 	fprintf(stderr, "[cuHook] caught call from %d!\n", idx);
 
 	// inspect kernel size and setup atomization info.
@@ -429,21 +382,12 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDi
 }
 
 CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** kernelParams, void** extra) {
-	if (real_cuLaunchKernelEx == NULL) {
-        if(cu_handle == NULL) cu_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        real_cuLaunchKernelEx = (CUresult (*)(const CUlaunchConfig*, CUfunction, void**, void**))real_dlsym(cu_handle, "cuLaunchKernelEx");
-        if(real_cuLaunchKernelEx == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchKernelEx == NULL\n");
-        }
-        if(real_cuLaunchKernelEx == cuLaunchKernelEx) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchKernelEx == cuLaunchKernelEx\n");
-        }
-    }
+    static CUresult (CUDAAPI *real_cuLaunchKernelEx)(const CUlaunchConfig*, CUfunction, void**, void**) =
+        (CUresult (CUDAAPI *)(const CUlaunchConfig*, CUfunction, void**, void**))memory_driver_symbol("cuLaunchKernelEx");
+    if (real_cuLaunchKernelEx == NULL) return CUDA_ERROR_NOT_INITIALIZED;
     int idx = memory_client_idx();
-    if(idx == -1) {
-        // fprintf(stderr, "Warning: launch from non-client, maybe scheduler?\n");
-        return real_cuLaunchKernelEx(config, f, kernelParams, extra);
-    }
+    if (idx < 0 || no_hook) return real_cuLaunchKernelEx(config, f, kernelParams, extra);
+
 	fprintf(stderr, "[cuExHook] caught call from %d!\n", idx);
 
 	int total_grid_dim = config->gridDimX * config->gridDimY * config->gridDimZ;
@@ -507,16 +451,11 @@ CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX, unsigned int g
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ, 
                         unsigned int sharedMemBytes, CUstream hStream, void** kernelParams, void** extra) {
 	fprintf(stderr, "Warning: (non-implemented) cuLaunchKernel_ptsz is captured!\n");
-	if (real_cuLaunchKernel_ptsz == NULL) {
-        if(cu_handle == NULL) cu_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        real_cuLaunchKernel_ptsz = (CUresult (*)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**))real_dlsym(cu_handle, "cuLaunchKernel_ptsz");
-        if(real_cuLaunchKernel_ptsz == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchKernel_ptsz == NULL\n");
-        }
-        if(real_cuLaunchKernel_ptsz == cuLaunchKernel_ptsz) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchKernel_ptsz == cuLaunchKernel_ptsz\n");
-        }
-    }
+	
+    static CUresult (CUDAAPI *real_cuLaunchKernel_ptsz)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) =
+        (CUresult (CUDAAPI *)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**))memory_driver_symbol("cuLaunchKernel_ptsz");
+    if (real_cuLaunchKernel_ptsz == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+
 	return real_cuLaunchKernel_ptsz(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams, extra);
 
 	
@@ -524,32 +463,22 @@ CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX, unsigned int g
 
 CUresult cuLaunchKernelEx_ptsz(const CUlaunchConfig* config, CUfunction f, void** kernelParams, void** extra) {
 	fprintf(stderr, "Warning: (non-implemented) cuLaunchKernelEx_ptsz is captured!\n");
-	if (real_cuLaunchKernelEx_ptsz == NULL) {
-        if(cu_handle == NULL) cu_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        real_cuLaunchKernelEx_ptsz = (CUresult (*)(const CUlaunchConfig* config, CUfunction f, void** kernelParams, void** extra))real_dlsym(cu_handle, "cuLaunchKernelEx_ptsz");
-        if(real_cuLaunchKernelEx_ptsz == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchKernelEx_ptsz == NULL\n");
-        }
-        if(real_cuLaunchKernelEx_ptsz == cuLaunchKernelEx_ptsz) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchKernelEx_ptsz == cuLaunchKernelEx_ptsz\n");
-        }
-    }
+
+    static CUresult (CUDAAPI *real_cuLaunchKernelEx_ptsz)(const CUlaunchConfig*, CUfunction, void**, void**) =
+        (CUresult (CUDAAPI *)(const CUlaunchConfig*, CUfunction, void**, void**))memory_driver_symbol("cuLaunchKernelEx_ptsz");
+    if (real_cuLaunchKernelEx_ptsz == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+
 	return real_cuLaunchKernelEx_ptsz(config, f, kernelParams, extra);
 
 }
 
 CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
 	fprintf(stderr, "Warning: (non-implemented) cuGraphLaunch is captured!\n");
-	if (real_cuGraphLaunch == NULL) {
-        if(cu_handle == NULL) cu_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        real_cuGraphLaunch = (CUresult (*)(CUgraphExec, CUstream))real_dlsym(cu_handle, "cuGraphLaunch");
-        if(real_cuGraphLaunch == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuGraphLaunch == NULL\n");
-        }
-        if(real_cuGraphLaunch == cuGraphLaunch) {
-            fprintf(stderr, "FATAL ERROR: real_cuGraphLaunch == cuGraphLaunch\n");
-        }
-    }
+
+	static CUresult (CUDAAPI *real_cuGraphLaunch)(CUgraphExec, CUstream) =
+        (CUresult (CUDAAPI *)(CUgraphExec, CUstream))memory_driver_symbol("cuGraphLaunch");
+    if (real_cuGraphLaunch == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+
 	return real_cuGraphLaunch(hGraphExec, hStream);
 	
 }
@@ -558,16 +487,11 @@ CUresult cuLaunchCooperativeKernel(CUfunction f, unsigned int gridDimX, unsigned
                         		unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ, 
                         		unsigned int sharedMemBytes, CUstream hStream, void** kernelParams) {
 	fprintf(stderr, "Warning: (non-implemented) cuLaunchCooperativeKernel is captured!\n");
-	if (real_cuLaunchCooperativeKernel == NULL) {
-        if(cu_handle == NULL) cu_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        real_cuLaunchCooperativeKernel = (CUresult (*)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**))real_dlsym(cu_handle, "cuLaunchCooperativeKernel");
-        if(real_cuLaunchCooperativeKernel == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchCooperativeKernel == NULL\n");
-        }
-        if(real_cuLaunchCooperativeKernel == cuLaunchCooperativeKernel) {
-            fprintf(stderr, "FATAL ERROR: real_cuLaunchCooperativeKernel == cuLaunchCooperativeKernel\n");
-        }
-    }
+
+    static CUresult (CUDAAPI *real_cuLaunchCooperativeKernel)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**) =
+        (CUresult (CUDAAPI *)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**))memory_driver_symbol("cuLaunchCooperativeKernel");
+    if (real_cuLaunchCooperativeKernel == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    
 	return real_cuLaunchCooperativeKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams);
 }
 
@@ -580,13 +504,13 @@ CUresult cuLaunchCooperativeKernel(CUfunction f, unsigned int gridDimX, unsigned
 	
 */
 cudaError_t cudaMemset(void* devPtr, int value, size_t count) {
-	if (real_cudaMemset == NULL) {
-        real_cudaMemset = (cudaError_t (*)(void*, int, size_t))real_dlsym(RTLD_NEXT, "cudaMemset");
-        if(real_cudaMemset == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cudaMemset == NULL\n");
-        }
+    int idx = memory_client_idx();
+    if (idx < 0) {
+        static cudaError_t (CUDARTAPI *real_cudaMemset)(void*, int, size_t) =
+            (cudaError_t (CUDARTAPI *)(void*, int, size_t))real_dlsym(RTLD_NEXT, "cudaMemset");
+        if (!real_cudaMemset) return cudaErrorInitializationError;
+        return real_cudaMemset(devPtr, value, count);
     }
-	int idx = get_idx();
 	fprintf(stderr, "[cudaMemsetHook] hooked from %d!\n", idx);
 
 	assert(work_queue_mutex != NULL);
@@ -611,13 +535,13 @@ cudaError_t cudaMemset(void* devPtr, int value, size_t count) {
 }
 
 cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t stream) {
-	if (real_cudaMemsetAsync == NULL) {
-        real_cudaMemsetAsync = (cudaError_t (*)(void*, int, size_t, cudaStream_t))real_dlsym(RTLD_NEXT, "cudaMemsetAsync");
-        if(real_cudaMemsetAsync == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cudaMemsetAsync == NULL\n");
-        }
+	int idx = memory_client_idx();
+    if (idx < 0) {
+        static cudaError_t (CUDARTAPI *real_cudaMemsetAsync)(void*, int, size_t, cudaStream_t) =
+            (cudaError_t (CUDARTAPI *)(void*, int, size_t, cudaStream_t))real_dlsym(RTLD_NEXT, "cudaMemsetAsync");
+        if (!real_cudaMemsetAsync) return cudaErrorInitializationError;
+        return real_cudaMemsetAsync(devPtr, value, count, stream);
     }
-	int idx = get_idx();
 	fprintf(stderr, "[cudaMemsetAsyncHook] hooked from %d!\n", idx);
 
 	assert(work_queue_mutex != NULL);
@@ -640,13 +564,13 @@ cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t 
 }
 
 cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
-	if (real_cudaMemcpy == NULL) {
-        real_cudaMemcpy = (cudaError_t (*)(void*, const void*, size_t, cudaMemcpyKind))real_dlsym(RTLD_NEXT, "cudaMemcpy");
-        if(real_cudaMemcpy == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cudaMemcpy == NULL\n");
-        }
+    int idx = memory_client_idx();
+    if (idx < 0) {
+        static cudaError_t (CUDARTAPI *real_cudaMemcpy)(void*, const void*, size_t, cudaMemcpyKind) =
+            (cudaError_t (CUDARTAPI *)(void*, const void*, size_t, cudaMemcpyKind))real_dlsym(RTLD_NEXT, "cudaMemcpy");
+        if (!real_cudaMemcpy) return cudaErrorInitializationError;
+        return real_cudaMemcpy(dst, src, count, kind);
     }
-	int idx = get_idx();
 	fprintf(stderr, "[cudaMemcpyHook] hooked from %d!\n", idx);
 
 	assert(work_queue_mutex != NULL);
@@ -671,13 +595,13 @@ cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind 
 }
 
 cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpyKind kind, cudaStream_t stream) {
-	if (real_cudaMemcpyAsync == NULL) {
-        real_cudaMemcpyAsync = (cudaError_t (*)(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t))real_dlsym(RTLD_NEXT, "cudaMemcpyAsync");
-        if(real_cudaMemcpyAsync == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cudaMemcpyAsync == NULL\n");
-        }
+    int idx = memory_client_idx();
+    if (idx < 0) {
+        static cudaError_t (CUDARTAPI *real_cudaMemcpyAsync)(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t) =
+            (cudaError_t (CUDARTAPI *)(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t))real_dlsym(RTLD_NEXT, "cudaMemcpyAsync");
+        if (!real_cudaMemcpyAsync) return cudaErrorInitializationError;
+        return real_cudaMemcpyAsync(dst, src, count, kind, stream);
     }
-	int idx = get_idx();
 	fprintf(stderr, "[cudaMemcpyAsyncHook] hooked from %d!\n", idx);
 
 	assert(work_queue_mutex != NULL);
@@ -746,18 +670,16 @@ cudaError_t CUDARTAPI cudaMallocAsync(void** devPtr, size_t size, cudaStream_t s
 }
 
 /*
-    Hooks for APIs that need context synchronizations.
+    Hook for APIs that need *context synchronization*.
+    running of these API blocks every kernel launch, and they need to wait until all works are completed.
+    it's never invoked before one cycle of kernel: kernel-metadata insert-metadata check is finished.
 */
 CUresult cuLibraryGetModule(CUmodule* pMod, CUlibrary library) {
-    if(real_cuLibraryGetModule == NULL) {
-        real_cuLibraryGetModule = (CUresult (*)(CUmodule*, CUlibrary))real_dlsym(RTLD_NEXT, "cuLibraryGetModule");
-        if(real_cuLibraryGetModule == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuLibraryGetModule == NULL\n");
-        }
-    }
-    if(no_hook) {
-        return real_cuLibraryGetModule(pMod, library);
-    }
+    static CUresult (CUDAAPI *real_cuLibraryGetModule)(CUmodule*, CUlibrary) =
+        (CUresult (CUDAAPI *)(CUmodule*, CUlibrary))memory_driver_symbol("cuLibraryGetModule");
+    if (real_cuLibraryGetModule == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    if (no_hook) return real_cuLibraryGetModule(pMod, library);
+
     // Wait until whole cuLaunchKernel -> metadata insert -> metadata check is finished.
     pthread_mutex_lock(context_sync_mutex_thr);
     CUresult result = real_cuLibraryGetModule(pMod, library);
@@ -766,15 +688,11 @@ CUresult cuLibraryGetModule(CUmodule* pMod, CUlibrary library) {
 }
 
 CUresult cuLibraryLoadData(CUlibrary* library, const void* code, CUjit_option* jitOptions, void** jitOptionsValues, unsigned int  numJitOptions, CUlibraryOption* libraryOptions, void** libraryOptionValues, unsigned int  numLibraryOptions) {
-    if(real_cuLibraryLoadData == NULL) {
-        real_cuLibraryLoadData = (CUresult (*)(CUlibrary*, const void*, CUjit_option*, void**, unsigned int, CUlibraryOption*, void**, unsigned int))real_dlsym(RTLD_NEXT, "cuLibraryLoadData");
-        if(real_cuLibraryLoadData == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuLibraryLoadData == NULL\n");
-        }
-    }
-    if(no_hook) {
-        return real_cuLibraryLoadData(library, code, jitOptions, jitOptionsValues, numJitOptions, libraryOptions, libraryOptionValues, numLibraryOptions);
-    }
+    static CUresult (CUDAAPI *real_cuLibraryLoadData)(CUlibrary*, const void*, CUjit_option*, void**, unsigned int, CUlibraryOption*, void**, unsigned int) =
+        (CUresult (CUDAAPI *)(CUlibrary*, const void*, CUjit_option*, void**, unsigned int, CUlibraryOption*, void**, unsigned int))memory_driver_symbol("cuLibraryLoadData");
+    if (real_cuLibraryLoadData == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    if (no_hook) return real_cuLibraryLoadData(library, code, jitOptions, jitOptionsValues, numJitOptions, libraryOptions, libraryOptionValues, numLibraryOptions);
+    
     // Wait until whole cuLaunchKernel -> metadata insert -> metadata check is finished.
     pthread_mutex_lock(context_sync_mutex_thr);
     CUresult result = real_cuLibraryLoadData(library, code, jitOptions, jitOptionsValues, numJitOptions, libraryOptions, libraryOptionValues, numLibraryOptions);
@@ -783,21 +701,17 @@ CUresult cuLibraryLoadData(CUlibrary* library, const void* code, CUjit_option* j
 }
 
 CUresult cuLibraryUnload(CUlibrary library) {
-    if(real_cuLibraryUnload == NULL) {
-        real_cuLibraryUnload = (CUresult (*)(CUlibrary))real_dlsym(RTLD_NEXT, "cuLibraryUnload");
-        if(real_cuLibraryUnload == NULL) {
-            fprintf(stderr, "FATAL ERROR: real_cuLibraryUnload == NULL\n");
-        }
-    }
-    if(no_hook) {
-        return real_cuLibraryUnload(library);
-    }
+    static CUresult (CUDAAPI *real_cuLibraryUnload)(CUlibrary) =
+        (CUresult (CUDAAPI *)(CUlibrary))memory_driver_symbol("cuLibraryUnload");
+    if (real_cuLibraryUnload == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    if (no_hook) return real_cuLibraryUnload(library);
 
     pthread_mutex_lock(context_sync_mutex_thr);
     CUresult result = real_cuLibraryUnload(library);
     pthread_mutex_unlock(context_sync_mutex_thr);
     return result;
 }
+
 /*
     Stream operation APIs.
     Each cuStreamCreate() always makes a queue and associated stream.
