@@ -1,3 +1,9 @@
+#pragma once
+#include <queue>
+#include <functional>
+#include <future>
+
+struct launch_queue;
 #define NO_WRAPPER 0
 
 #define THREAD_NUM 9
@@ -5,7 +11,8 @@
 enum record_type {
 	RECORD_CULAUNCHKERNEL,
 	RECORD_CULAUNCHKERNELEX,
-	RECORD_CUDAEVENT,
+	RECORD_STREAM_ENTRY,
+    RECORD_OPERATION,
 	RECORD_CUDAMEMSET,
 	RECORD_CUDAMEMSETASYNC,
 	RECORD_CUDAMEMCPY,
@@ -47,9 +54,10 @@ typedef struct record_cuLaunchKernelEx {
 	uint32_t hidx;
 } record_cuLaunchKernelEx;
 
-typedef struct record_cudaEvent {
-	cudaEvent_t event;
-} record_cudaEvent;
+struct driver_operation {
+    std::function<CUresult(CUstream)> submit;
+    CUresult result;
+};
 
 typedef struct record_cudaMemset {
 	void* devPtr;
@@ -131,7 +139,8 @@ union record_data {
 	record_cuMemFreeHost r_cuMemFreeHost;
 	record_cuLaunchKernel r_cuLaunchKernel;
 	record_cuLaunchKernelEx r_cuLaunchKernelEx;
-	record_cudaEvent r_cudaEvent;
+	launch_queue* stream_queue;
+    driver_operation* operation;
 	record_cudaMemset r_cudaMemset;
 	record_cudaMemsetAsync r_cudaMemsetAsync;
 	record_cudaMemcpy r_cudaMemcpy;
@@ -144,12 +153,17 @@ union record_data {
 typedef struct queue_record {
 	enum record_type type;
 	union record_data data;
+    CUstream requested_stream;
+    std::promise<void>* done;
 } queue_record;
 
 
 
-typedef struct launch_queue {
-	cuStream inner_stream;
-	queue<queue_record>* work_queue;
-	pthread_mutex_t* work_queue_mutex;
-} launch_queue;
+// Slots are stable for the lifetime of the scheduler. Slot 0, 1 and 2
+// are reserved for CUDA's default, legacy and per-thread stream handles.
+struct launch_queue {
+    CUstream inner_stream = nullptr;
+    int owner = -1;
+    bool closing = false;
+    std::queue<queue_record> work_queue; // Protected by default_queue_mutex[owner].
+};

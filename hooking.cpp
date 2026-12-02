@@ -18,9 +18,8 @@
 											The top design is differtiantiate between 'pure-memory' operation and 'kernel-may-involved' operations.
 											I want to make a separate work queue dealing with only memory operations because that is how CUDA works.
 											As mentioned earlier, some operations like cudaMemset() or cudaMemcpy(..., DtoD) involves kernel launch, so they need to be treated like kernel launch.
-	* NO HOOK * Stream & Event Management: 	Currently, we ignore the stream and put everything to our stream,
-											However, when events and syncrhonizations are involved, we need to hook events.
-											Will be implemented later after all basic operations are done.
+	* DRIVER HOOK * Stream & Event Management: virtual streams, event records and waits.
+
 	
 	Cooperative Launch: 					LithOS mentioned that we need to turn off atomization for here.
                                             Will be implemented later.
@@ -39,6 +38,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <queue>
+#include <vector>
 #include <pthread.h>
 #include <assert.h>
 #include <string.h>
@@ -62,14 +62,11 @@ bool no_hook = true;
 pthread_t* thread_ids;
 
 /* 
-	default queue, which corresponds to the 'default stream'.
-    created only one for threads.
+	Per-client operation FIFO. Explicit streams add dispatch tokens here.
 
 */
 queue<queue_record>** default_queue;
 pthread_mutex_t** default_queue_mutex;
-
-;
 
 /*
 	function that loads the real instance of dlsym().
@@ -150,6 +147,84 @@ static int memory_client_idx() {
     for (int i = 0; i < THREAD_NUM; ++i)
         if (pthread_equal(pthread_self(), thread_ids[i])) return i;
     return -1;
+}
+
+// A token in the owner's operation FIFO schedules one entry of its stream FIFO.
+static const uintptr_t slot_count = 4096;
+static launch_queue stream_slots[slot_count];
+static CUevent event_slots[slot_count];
+static pthread_mutex_t slots_mutex = PTHREAD_MUTEX_INITIALIZER;
+static CUstream client_ptds[THREAD_NUM];
+
+extern "C" void register_client_stream(int client, CUstream stream) {
+    client_ptds[client] = stream;
+}
+
+struct stream_target {
+    int owner;
+    launch_queue* slot;
+    CUstream stream;
+};
+
+// Caller holds slots_mutex until insertion into the operation FIFO.
+static CUresult find_target(int client, CUstream stream, stream_target& target) {
+    target = {client, nullptr, stream};
+    uintptr_t id = (uintptr_t)stream;
+    if (id <= 2 || id >= slot_count) return CUDA_SUCCESS;
+    launch_queue& slot = stream_slots[id];
+    if (slot.owner < 0 || slot.closing) return CUDA_ERROR_INVALID_HANDLE;
+    target = {slot.owner, &slot, slot.inner_stream};
+    return CUDA_SUCCESS;
+}
+
+// Caller holds the owner's operation FIFO mutex.
+static void push_stream_record(const stream_target& target, const queue_record& record) {
+    if (!target.slot) {
+        default_queue[target.owner]->push(record);
+        return;
+    }
+    target.slot->work_queue.push(record);
+    record_data token;
+    token.stream_queue = target.slot;
+    default_queue[target.owner]->push({RECORD_STREAM_ENTRY, token});
+}
+
+// Keep borrowed arguments alive through driver submission, including cross-client use.
+static CUresult submit_records(int client, CUstream stream, queue_record record,
+                               unsigned count = 1, unsigned atom_size = 0, bool wait = true) {
+    std::promise<void> done;
+    if (stream == CU_STREAM_LEGACY) stream = nullptr;
+    record.requested_stream = stream;
+    pthread_mutex_lock(&slots_mutex);
+    stream_target target;
+    CUresult result = find_target(client, stream, target);
+    if (result == CUDA_SUCCESS) {
+        pthread_mutex_lock(default_queue_mutex[target.owner]);
+        for (unsigned i = 0; i < count; ++i) {
+            if (i + 1 == count && (wait || target.owner != client)) record.done = &done;
+            push_stream_record(target, record);
+            if (record.type == RECORD_CULAUNCHKERNEL) {
+                record.data.r_cuLaunchKernel.lidx += atom_size;
+                record.data.r_cuLaunchKernel.hidx += atom_size;
+            } else if (record.type == RECORD_CULAUNCHKERNELEX) {
+                record.data.r_cuLaunchKernelEx.lidx += atom_size;
+                record.data.r_cuLaunchKernelEx.hidx += atom_size;
+            }
+        }
+        pthread_mutex_unlock(default_queue_mutex[target.owner]);
+    }
+    pthread_mutex_unlock(&slots_mutex);
+    if (result == CUDA_SUCCESS && (wait || target.owner != client))
+        done.get_future().wait();
+    return result;
+}
+
+static CUresult run_operation(int client, CUstream stream, std::function<CUresult(CUstream)> submit) {
+    driver_operation op = {submit, CUDA_SUCCESS};
+    record_data data;
+    data.operation = &op;
+    CUresult result = submit_records(client, stream, {RECORD_OPERATION, data});
+    return result == CUDA_SUCCESS ? op.result : result;
 }
 
 extern "C" {
@@ -264,33 +339,11 @@ CUresult CUDAAPI cuMemFreeHost(void* p) {
 }
 
 
-/*
-	*exact* behavior of cudaDeviceSynchronize() need to be inspected.
-
-	For now, it creates a cudaevent, attaches in default_queue.
-	and wait until it gets scheduled and eventually finished.
-*/
 cudaError_t cudaDeviceSynchronize(void) {
-	
-	cudaEvent_t event;
-	cudaEventCreate(&event);
-	int idx = get_idx();
-
-	record_cudaEvent new_record;
-	new_record = {event};
-	union record_data new_record_data;
-	new_record_data.r_cudaEvent = new_record;
-	queue_record new_qrecord = {RECORD_CUDAEVENT, new_record_data};
-
-	pthread_mutex_lock(default_queue_mutex[idx]);
-	default_queue[idx]->push(new_qrecord);
-	pthread_mutex_unlock(default_queue_mutex[idx]);
-	
-	block(idx, default_queue_mutex, default_queue);
-	cudaEventSynchronize(event);
-
-	cudaEventDestroy(event);
-	return cudaSuccess;
+    static cudaError_t (*sync)() = (cudaError_t (*)())real_dlsym(RTLD_NEXT, "cudaDeviceSynchronize");
+    int client = memory_client_idx();
+    if (client >= 0) block(client, default_queue_mutex, default_queue);
+    return sync ? sync() : cudaErrorInitializationError;
 }
 
 /*
@@ -346,41 +399,22 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDi
 	int atom_size = (total_grid_dim % atom_num == 0) ? (total_grid_dim / atom_num) : (total_grid_dim / atom_num + 1);
 	
 
-	CUresult err = CUDA_SUCCESS;
 	record_cuLaunchKernel new_record;
 	
 	assert(default_queue_mutex != NULL);
 	assert(default_queue != NULL);
 
-	new_record = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams, extra, 0, atom_size};
+	new_record = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams, extra, 0, (uint32_t)atom_size};
 	union record_data new_record_data;
 	new_record_data.r_cuLaunchKernel = new_record;
 	queue_record new_qrecord = {RECORD_CULAUNCHKERNEL, new_record_data};
 
-	pthread_mutex_lock(default_queue_mutex[idx]);
-	// Atomization.
-	for(int i=0; i<atom_num; i++) {
-        if(NO_WRAPPER == 1) {
-            default_queue[idx]->push(new_qrecord);
-            break;
-        }
-		default_queue[idx]->push(new_qrecord);
-		new_qrecord.data.r_cuLaunchKernel.lidx += atom_size;
-		new_qrecord.data.r_cuLaunchKernel.hidx += atom_size;
-	}
-	
-
-	pthread_mutex_unlock(default_queue_mutex[idx]);
-	
-	if(!cudaLaunchKernel_launched[idx]) {
-		fprintf(stderr, "[cuHook] block-start from %d!\n", idx);
-		block(idx, default_queue_mutex, default_queue);
-		fprintf(stderr, "[cuHook] block-end from %d!\n", idx);
-	}
-
-    return err;
+	return submit_records(idx, hStream, new_qrecord,
+                          NO_WRAPPER ? 1 : atom_num, atom_size, !cudaLaunchKernel_launched[idx]);
 
 }
+
+static CUresult event_handle(CUevent event, CUevent& inner);
 
 CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** kernelParams, void** extra) {
     static CUresult (CUDAAPI *real_cuLaunchKernelEx)(const CUlaunchConfig*, CUfunction, void**, void**) =
@@ -388,6 +422,33 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** ker
     if (real_cuLaunchKernelEx == NULL) return CUDA_ERROR_NOT_INITIALIZED;
     int idx = memory_client_idx();
     if (idx < 0 || no_hook) return real_cuLaunchKernelEx(config, f, kernelParams, extra);
+
+    if (!config || (config->numAttrs && !config->attrs)) return CUDA_ERROR_INVALID_VALUE;
+    // Launch-completion and programmatic events belong to a single physical
+    // launch. Submit once and translate event handles in a private config.
+    for (unsigned i = 0; i < config->numAttrs; ++i) {
+        CUlaunchAttributeID id = config->attrs[i].id;
+        if (id != CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_EVENT &&
+            id != CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT) continue;
+        return run_operation(idx, config->hStream, [=](CUstream inner) {
+            CUlaunchConfig copy = *config;
+            std::vector<CUlaunchAttribute> attrs(config->attrs, config->attrs + config->numAttrs);
+            for (auto& attr : attrs) {
+                CUevent* event = nullptr;
+                if (attr.id == CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_EVENT)
+                    event = &attr.value.programmaticEvent.event;
+                if (attr.id == CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT)
+                    event = &attr.value.launchCompletionEvent.event;
+                if (event) {
+                    CUresult result = event_handle(*event, *event);
+                    if (result != CUDA_SUCCESS) return result;
+                }
+            }
+            copy.attrs = attrs.data();
+            copy.hStream = inner;
+            return real_cuLaunchKernelEx(&copy, f, kernelParams, extra);
+        });
+    }
 
 	fprintf(stderr, "[cuExHook] caught call from %d!\n", idx);
 
@@ -397,61 +458,27 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** ker
 	int atom_num = 8;
 	int atom_size = (total_grid_dim % atom_num == 0) ? (total_grid_dim / atom_num) : (total_grid_dim / atom_num + 1);
 	
-    // TODO: check lifetime of attrs.
-    CUlaunchConfig new_config = {
-        config->gridDimX,
-        config->gridDimY,
-        config->gridDimZ,
-        config->blockDimX,
-        config->blockDimY,
-        config->blockDimZ,
-        config->sharedMemBytes,
-        config->hStream,
-        config->attrs,
-        config->numAttrs,
-    };
-	CUresult err = CUDA_SUCCESS;
 	record_cuLaunchKernelEx new_record;
 	
 	assert(default_queue_mutex != NULL);
 	assert(default_queue != NULL);
 
-	new_record = {new_config, f, kernelParams, extra, 0, atom_size};
+	new_record = {*config, f, kernelParams, extra, 0, (uint32_t)atom_size};
 	union record_data new_record_data;
 	new_record_data.r_cuLaunchKernelEx = new_record;
 	queue_record new_qrecord = {RECORD_CULAUNCHKERNELEX, new_record_data};
 
 
-	pthread_mutex_lock(default_queue_mutex[idx]);
-	// Atomization.
-	for(int i=0; i<atom_num; i++) {
-        if(NO_WRAPPER == 1) {
-            default_queue[idx]->push(new_qrecord);
-            break;
-        }
-		default_queue[idx]->push(new_qrecord);
-		new_qrecord.data.r_cuLaunchKernelEx.lidx += atom_size;
-		new_qrecord.data.r_cuLaunchKernelEx.hidx += atom_size;
-	}
-	
+	return submit_records(idx, config->hStream, new_qrecord,
+                          NO_WRAPPER ? 1 : atom_num, atom_size,
+                          config->numAttrs || !cudaLaunchKernel_launched[idx]);
 
-	pthread_mutex_unlock(default_queue_mutex[idx]);
-	
-	if(!cudaLaunchKernel_launched[idx]) {
-		fprintf(stderr, "[cuExHook] block-start from %d!\n", idx);
-		block(idx, default_queue_mutex, default_queue);
-		fprintf(stderr, "[cuExHook] block-end from %d!\n", idx);
-	}
-
-    return err;
-
-	
 }
 
 CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ, 
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ, 
                         unsigned int sharedMemBytes, CUstream hStream, void** kernelParams, void** extra) {
-	fprintf(stderr, "Warning: (non-implemented) cuLaunchKernel_ptsz is captured!\n");
+	if (memory_client_idx() >= 0) return cuLaunchKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream ? hStream : CU_STREAM_PER_THREAD, kernelParams, extra);
 	
     static CUresult (CUDAAPI *real_cuLaunchKernel_ptsz)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) =
         (CUresult (CUDAAPI *)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**))memory_driver_symbol("cuLaunchKernel_ptsz");
@@ -463,7 +490,11 @@ CUresult cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX, unsigned int g
 }
 
 CUresult cuLaunchKernelEx_ptsz(const CUlaunchConfig* config, CUfunction f, void** kernelParams, void** extra) {
-	fprintf(stderr, "Warning: (non-implemented) cuLaunchKernelEx_ptsz is captured!\n");
+	if (memory_client_idx() >= 0 && config) {
+        CUlaunchConfig copy = *config;
+        if (!copy.hStream) copy.hStream = CU_STREAM_PER_THREAD;
+        return cuLaunchKernelEx(&copy, f, kernelParams, extra);
+    }
 
     static CUresult (CUDAAPI *real_cuLaunchKernelEx_ptsz)(const CUlaunchConfig*, CUfunction, void**, void**) =
         (CUresult (CUDAAPI *)(const CUlaunchConfig*, CUfunction, void**, void**))memory_driver_symbol("cuLaunchKernelEx_ptsz");
@@ -480,7 +511,11 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
         (CUresult (CUDAAPI *)(CUgraphExec, CUstream))memory_driver_symbol("cuGraphLaunch");
     if (real_cuGraphLaunch == NULL) return CUDA_ERROR_NOT_INITIALIZED;
 
-	return real_cuGraphLaunch(hGraphExec, hStream);
+	int client = memory_client_idx();
+    if (client >= 0) return run_operation(client, hStream, [=](CUstream inner) {
+        return real_cuGraphLaunch(hGraphExec, inner);
+    });
+    return real_cuGraphLaunch(hGraphExec, hStream);
 	
 }
 
@@ -493,7 +528,11 @@ CUresult cuLaunchCooperativeKernel(CUfunction f, unsigned int gridDimX, unsigned
         (CUresult (CUDAAPI *)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**))memory_driver_symbol("cuLaunchCooperativeKernel");
     if (real_cuLaunchCooperativeKernel == NULL) return CUDA_ERROR_NOT_INITIALIZED;
     
-	return real_cuLaunchCooperativeKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams);
+	int client = memory_client_idx();
+    if (client >= 0) return run_operation(client, hStream, [=](CUstream inner) {
+        return real_cuLaunchCooperativeKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, inner, kernelParams);
+    });
+    return real_cuLaunchCooperativeKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams);
 }
 
 
@@ -554,14 +593,8 @@ cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t 
 	new_record_data.r_cudaMemsetAsync = new_record;
 	queue_record new_qrecord = {RECORD_CUDAMEMSETASYNC, new_record_data};
 
-	pthread_mutex_lock(default_queue_mutex[idx]);
-	default_queue[idx]->push(new_qrecord);
-	pthread_mutex_unlock(default_queue_mutex[idx]);
-	
-	// Async is not blocking 'at user level', so no block here.
-	// but it's certainly blocking 'at OS level'.
-
-	return cudaSuccess;
+	CUresult result = submit_records(idx, stream, new_qrecord);
+    return (cudaError_t)result;
 }
 
 cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
@@ -614,15 +647,8 @@ cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpy
 	new_record_data.r_cudaMemcpyAsync = new_record;
 	queue_record new_qrecord = {RECORD_CUDAMEMCPYASYNC, new_record_data};
 
-	pthread_mutex_lock(default_queue_mutex[idx]);
-	default_queue[idx]->push(new_qrecord);
-	pthread_mutex_unlock(default_queue_mutex[idx]);
-	
-    fprintf(stderr, "[cudaMemcpyAsyncHook] blocking from %d!\n", idx);
-	block(idx, default_queue_mutex, default_queue);
-	fprintf(stderr, "[cudaMemcpyAsyncHook] unblocking from %d!\n", idx);
-
-	return cudaSuccess;
+	CUresult result = submit_records(idx, stream, new_qrecord);
+    return (cudaError_t)result;
 
 }
 
@@ -662,12 +688,8 @@ cudaError_t CUDARTAPI cudaMallocAsync(void** devPtr, size_t size, cudaStream_t s
     data.r_cudaMallocAsync = {devPtr, size, stream};
     queue_record record = {RECORD_CUDAMALLOCASYNC, data};
 
-    pthread_mutex_lock(default_queue_mutex[idx]);
-    default_queue[idx]->push(record);
-    pthread_mutex_unlock(default_queue_mutex[idx]);
-
-    block(idx, default_queue_mutex, default_queue);
-    return cudaSuccess;
+    CUresult result = submit_records(idx, stream, record);
+    return (cudaError_t)result;
 }
 
 /*
@@ -739,56 +761,97 @@ CUresult cuStreamSetAttribute ( CUstream hStream, CUstreamAttrID attr, const CUs
 */
 
 /*
-    Essential Stream APIs that need to be implemented.
-
-    To reduce discrepancy between actual cuda API and hooked API,
-    and minimize overhead of putting another layer of virtualization using other record of cuEvent,
-    we use this approach:
-    1. cuStreamCreate() queues STREAM_CREATE[client_idx, Flags] on operation queue.
-    2. blocks until the scheduler has finished the STREAM_CREATE operation.
-    3. scheduler receives STREAM_CREATE[client_idx, Flags].
-    4. scheduler allocates a launch queue in static launch queue array, at T'th slot.
-        launch queue calls real_cuStreamCreate() to create inner stream.
-    (5. scheduler picks a random number pseudo_stream, and makes a mapping structure pseudo_stream -> T.)
-    5. scheduler picks pseudo_stream = T.
-    6. scheduler wakes up the thread and give the value T.
-    7. client sets *phStream = T and return.
-
-    scheduler feeds the launch queue entry into the inner_stream only.
-
-    cuStreamQuery() checks both launch queue and inner stream.
-    cuStreamSynchronize() checks the launch queue, waits until it's empty, then it calls real_cuStreamSynchronize() on inner stream.
-    cuStreamWaitEvent(): On inspect.
-    cuEventCreate(), cuEventDestroy() works same.
-    cuEventRecord(): On inspect.
-    cuEventSynchronize(): On inspect.
+    Essential stream APIs. Creation returns a slot after the scheduler creates
+    the inner stream. Query includes pending host work. Synchronization waits
+    for submission before waiting on the real stream from the client thread.
 */
-/*
-CUresult cuStreamCreate(CUstream* phStream, unsigned int Flags) {
-
+// Creation and destruction run on the scheduler. CUDA owns GPU-side retirement.
+static CUresult create_stream(CUstream* out, unsigned flags, int priority, bool prioritized) {
+    static CUresult (CUDAAPI *create)(CUstream*, unsigned) =
+        (CUresult (CUDAAPI *)(CUstream*, unsigned))memory_driver_symbol("cuStreamCreate");
+    static CUresult (CUDAAPI *create_priority)(CUstream*, unsigned, int) =
+        (CUresult (CUDAAPI *)(CUstream*, unsigned, int))memory_driver_symbol("cuStreamCreateWithPriority");
+    int client = memory_client_idx();
+    if (prioritized ? !create_priority : !create) return CUDA_ERROR_NOT_INITIALIZED;
+    if (client < 0) return prioritized ? create_priority(out, flags, priority) : create(out, flags);
+    if (!out) return CUDA_ERROR_INVALID_VALUE;
+    return run_operation(client, nullptr, [=](CUstream) {
+        uintptr_t id = 3;
+        // Only the scheduler allocates or releases slots.
+        while (id < slot_count && stream_slots[id].owner >= 0) ++id;
+        if (id == slot_count) return CUDA_ERROR_OUT_OF_MEMORY;
+        CUstream inner;
+        CUresult result = prioritized ? create_priority(&inner, flags, priority) : create(&inner, flags);
+        if (result == CUDA_SUCCESS) {
+            pthread_mutex_lock(&slots_mutex);
+            stream_slots[id].inner_stream = inner;
+            stream_slots[id].owner = client;
+            stream_slots[id].closing = false;
+            *out = (CUstream)id;
+            pthread_mutex_unlock(&slots_mutex);
+        }
+        return result;
+    });
 }
 
-CUresult cuStreamCreateWithPriority(CUstream* phStream, unsigned int flags, int priority) {
-
+CUresult CUDAAPI cuStreamCreate(CUstream* out, unsigned flags) {
+    return create_stream(out, flags, 0, false);
 }
 
-CUresult cuStreamDestroy(CUstream hStream) {
-
+CUresult CUDAAPI cuStreamCreateWithPriority(CUstream* out, unsigned flags, int priority) {
+    return create_stream(out, flags, priority, true);
 }
 
-CUresult cuStreamQuery(CUstream hStream) {
+static CUresult handle_cuStreamDestroy(CUstream stream, bool old_abi) {
+    static CUresult (CUDAAPI *modern)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamDestroy_v2");
+    static CUresult (CUDAAPI *legacy)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamDestroy");
+    auto destroy = old_abi ? legacy : modern;
+    uintptr_t id = (uintptr_t)stream;
+    int client = memory_client_idx();
+    if (!destroy) return CUDA_ERROR_NOT_INITIALIZED;
+    if (client < 0 || id < 3 || id >= slot_count) return destroy(stream);
 
+    // Close admissions and append the destroy after all previously accepted work.
+    pthread_mutex_lock(&slots_mutex);
+    stream_target target;
+    CUresult result = find_target(client, stream, target);
+    if (result != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&slots_mutex);
+        return result;
+    }
+    target.slot->closing = true;
+    driver_operation op = {[=](CUstream) {
+        CUresult status = destroy(target.stream);
+        pthread_mutex_lock(&slots_mutex);
+        if (status == CUDA_SUCCESS) {
+            target.slot->inner_stream = nullptr;
+            target.slot->owner = -1;
+        }
+        target.slot->closing = false;
+        pthread_mutex_unlock(&slots_mutex);
+        return status;
+    }, CUDA_SUCCESS};
+    record_data data;
+    data.operation = &op;
+    pthread_mutex_lock(default_queue_mutex[target.owner]);
+    std::promise<void> done;
+    default_queue[target.owner]->push({RECORD_OPERATION, data, nullptr, &done});
+    pthread_mutex_unlock(default_queue_mutex[target.owner]);
+    pthread_mutex_unlock(&slots_mutex);
+    done.get_future().wait();
+    return op.result;
 }
 
-CUresult cuStreamSynchronize(CUstream hStream) {
-
+CUresult CUDAAPI cuStreamDestroy(CUstream stream) {
+    return handle_cuStreamDestroy(stream, false);
 }
 
-CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
-
-
+CUresult CUDAAPI cuStreamDestroy_legacy(CUstream) asm("cuStreamDestroy");
+CUresult CUDAAPI cuStreamDestroy_legacy(CUstream stream) {
+    return handle_cuStreamDestroy(stream, true);
 }
-*/
 
 
 /*
@@ -803,36 +866,243 @@ CUresult cuEventElapsedTime_v2 ( float* pMilliseconds, CUevent hStart, CUevent h
 */
 
 /*
-    Essential Event APIs that need to be implemented.
+    Essential event APIs. A record or wait returns after driver submission.
+    CUDA therefore retains the captured generation across later re-records.
 */ 
 
-/*
-CUresult cuEventCreate(CUevent* phEvent, unsigned int  Flags) {
-
+static const uintptr_t first_event = slot_count;
+static CUresult event_handle(CUevent event, CUevent& inner) {
+    uintptr_t id = (uintptr_t)event;
+    if (id < first_event || id >= first_event + slot_count) {
+        inner = event;
+        return CUDA_SUCCESS;
+    }
+    pthread_mutex_lock(&slots_mutex);
+    inner = event_slots[id - first_event];
+    pthread_mutex_unlock(&slots_mutex);
+    return inner ? CUDA_SUCCESS : CUDA_ERROR_INVALID_HANDLE;
 }
 
-CUresult cuEventDestroy(CUevent hEvent) {
-
+CUresult CUDAAPI cuEventCreate(CUevent* out, unsigned flags) {
+    static CUresult (CUDAAPI *create)(CUevent*, unsigned) =
+        (CUresult (CUDAAPI *)(CUevent*, unsigned))memory_driver_symbol("cuEventCreate");
+    int client = memory_client_idx();
+    if (!create) return CUDA_ERROR_NOT_INITIALIZED;
+    if (client < 0) return create(out, flags);
+    if (!out) return CUDA_ERROR_INVALID_VALUE;
+    return run_operation(client, nullptr, [=](CUstream) {
+        uintptr_t id = 0;
+        while (id < slot_count && event_slots[id]) ++id;
+        if (id == slot_count) return CUDA_ERROR_OUT_OF_MEMORY;
+        CUevent inner;
+        CUresult result = create(&inner, flags);
+        if (result == CUDA_SUCCESS) {
+            pthread_mutex_lock(&slots_mutex);
+            event_slots[id] = inner;
+            *out = (CUevent)(first_event + id);
+            pthread_mutex_unlock(&slots_mutex);
+        }
+        return result;
+    });
 }
 
-CUresult cuEventQuery(CUevent hEvent) {
-
+static CUresult handle_cuEventDestroy(CUevent event, bool old_abi) {
+    static CUresult (CUDAAPI *modern)(CUevent) =
+        (CUresult (CUDAAPI *)(CUevent))memory_driver_symbol("cuEventDestroy_v2");
+    static CUresult (CUDAAPI *legacy)(CUevent) =
+        (CUresult (CUDAAPI *)(CUevent))memory_driver_symbol("cuEventDestroy");
+    auto destroy = old_abi ? legacy : modern;
+    int client = memory_client_idx();
+    if (!destroy) return CUDA_ERROR_NOT_INITIALIZED;
+    if (client < 0) return destroy(event);
+    return run_operation(client, nullptr, [=](CUstream) {
+        CUevent inner;
+        CUresult status = event_handle(event, inner);
+        if (status != CUDA_SUCCESS) return status;
+        status = destroy(inner);
+        if (status == CUDA_SUCCESS && inner != event) {
+            pthread_mutex_lock(&slots_mutex);
+            event_slots[(uintptr_t)event - first_event] = nullptr;
+            pthread_mutex_unlock(&slots_mutex);
+        }
+        return status;
+    });
 }
 
-CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
-
+CUresult CUDAAPI cuEventDestroy(CUevent event) {
+    return handle_cuEventDestroy(event, false);
 }
 
-CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int  flags) {
-
-
+CUresult CUDAAPI cuEventDestroy_legacy(CUevent) asm("cuEventDestroy");
+CUresult CUDAAPI cuEventDestroy_legacy(CUevent event) {
+    return handle_cuEventDestroy(event, true);
 }
 
-CUresult cuEventSynchronize(CUevent hEvent) {
 
-
+static CUresult handle_cuStreamQuery(CUstream stream, bool per_thread) {
+    static CUresult (CUDAAPI *legacy)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamQuery");
+    static CUresult (CUDAAPI *ptsz)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamQuery_ptsz");
+    auto call = per_thread ? ptsz : legacy;
+    if (!call) return CUDA_ERROR_NOT_INITIALIZED;
+    int client = memory_client_idx();
+    if (client < 0) return call(stream);
+    if (per_thread && !stream) stream = CU_STREAM_PER_THREAD;
+    if (stream == CU_STREAM_LEGACY) stream = nullptr;
+    pthread_mutex_lock(&slots_mutex);
+    stream_target target;
+    CUresult status = find_target(client, stream, target);
+    bool pending = false;
+    if (status == CUDA_SUCCESS) {
+        pthread_mutex_lock(default_queue_mutex[target.owner]);
+        if (target.slot) pending = !target.slot->work_queue.empty();
+        else {
+            auto queued = *default_queue[target.owner];
+            while (!queued.empty() && !pending) {
+                const auto& record = queued.front();
+                pending = record.type != RECORD_STREAM_ENTRY && record.requested_stream == stream;
+                queued.pop();
+            }
+        }
+        pthread_mutex_unlock(default_queue_mutex[target.owner]);
+    }
+    pthread_mutex_unlock(&slots_mutex);
+    if (status != CUDA_SUCCESS) return status;
+    if (pending) return CUDA_ERROR_NOT_READY;
+    return call(stream == CU_STREAM_PER_THREAD ? client_ptds[client] : target.stream);
 }
-*/
+
+CUresult CUDAAPI cuStreamQuery(CUstream stream) {
+    return handle_cuStreamQuery(stream, false);
+}
+
+CUresult CUDAAPI cuStreamQuery_ptsz(CUstream stream) {
+    return handle_cuStreamQuery(stream, true);
+}
+
+static CUresult handle_cuStreamSynchronize(CUstream stream, bool per_thread) {
+    static CUresult (CUDAAPI *legacy)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamSynchronize");
+    static CUresult (CUDAAPI *ptsz)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamSynchronize_ptsz");
+    auto call = per_thread ? ptsz : legacy;
+    if (!call) return CUDA_ERROR_NOT_INITIALIZED;
+    int client = memory_client_idx();
+    if (client < 0) return call(stream);
+    if (per_thread && !stream) stream = CU_STREAM_PER_THREAD;
+    CUstream inner;
+    CUresult status = run_operation(client, stream, [&](CUstream submitted) {
+        inner = submitted;
+        return CUDA_SUCCESS;
+    });
+    return status == CUDA_SUCCESS ? call(inner) : status;
+}
+
+CUresult CUDAAPI cuStreamSynchronize(CUstream stream) {
+    return handle_cuStreamSynchronize(stream, false);
+}
+
+CUresult CUDAAPI cuStreamSynchronize_ptsz(CUstream stream) {
+    return handle_cuStreamSynchronize(stream, true);
+}
+
+static CUresult handle_cuStreamWaitEvent(CUstream stream, CUevent event, unsigned flags, bool per_thread) {
+    static CUresult (CUDAAPI *legacy)(CUstream, CUevent, unsigned) =
+        (CUresult (CUDAAPI *)(CUstream, CUevent, unsigned))memory_driver_symbol("cuStreamWaitEvent");
+    static CUresult (CUDAAPI *ptsz)(CUstream, CUevent, unsigned) =
+        (CUresult (CUDAAPI *)(CUstream, CUevent, unsigned))memory_driver_symbol("cuStreamWaitEvent_ptsz");
+    auto call = per_thread ? ptsz : legacy;
+    if (!call) return CUDA_ERROR_NOT_INITIALIZED;
+    int client = memory_client_idx();
+    if (client < 0) return call(stream, event, flags);
+    if (per_thread && !stream) stream = CU_STREAM_PER_THREAD;
+    return run_operation(client, stream, [=](CUstream submitted) {
+        CUevent inner;
+        CUresult status = event_handle(event, inner);
+        return status == CUDA_SUCCESS ? call(submitted, inner, flags) : status;
+    });
+}
+
+CUresult CUDAAPI cuStreamWaitEvent(CUstream stream, CUevent event, unsigned flags) {
+    return handle_cuStreamWaitEvent(stream, event, flags, false);
+}
+
+CUresult CUDAAPI cuStreamWaitEvent_ptsz(CUstream stream, CUevent event, unsigned flags) {
+    return handle_cuStreamWaitEvent(stream, event, flags, true);
+}
+
+static CUresult handle_cuEventRecord(CUevent event, CUstream stream, bool per_thread) {
+    static CUresult (CUDAAPI *legacy)(CUevent, CUstream) =
+        (CUresult (CUDAAPI *)(CUevent, CUstream))memory_driver_symbol("cuEventRecord");
+    static CUresult (CUDAAPI *ptsz)(CUevent, CUstream) =
+        (CUresult (CUDAAPI *)(CUevent, CUstream))memory_driver_symbol("cuEventRecord_ptsz");
+    auto call = per_thread ? ptsz : legacy;
+    if (!call) return CUDA_ERROR_NOT_INITIALIZED;
+    int client = memory_client_idx();
+    if (client < 0) return call(event, stream);
+    if (per_thread && !stream) stream = CU_STREAM_PER_THREAD;
+    return run_operation(client, stream, [=](CUstream submitted) {
+        CUevent inner;
+        CUresult status = event_handle(event, inner);
+        return status == CUDA_SUCCESS ? call(inner, submitted) : status;
+    });
+}
+
+CUresult CUDAAPI cuEventRecord(CUevent event, CUstream stream) {
+    return handle_cuEventRecord(event, stream, false);
+}
+
+CUresult CUDAAPI cuEventRecord_ptsz(CUevent event, CUstream stream) {
+    return handle_cuEventRecord(event, stream, true);
+}
+
+static CUresult handle_cuEventRecordWithFlags(CUevent event, CUstream stream, unsigned flags, bool per_thread) {
+    static CUresult (CUDAAPI *legacy)(CUevent, CUstream, unsigned) =
+        (CUresult (CUDAAPI *)(CUevent, CUstream, unsigned))memory_driver_symbol("cuEventRecordWithFlags");
+    static CUresult (CUDAAPI *ptsz)(CUevent, CUstream, unsigned) =
+        (CUresult (CUDAAPI *)(CUevent, CUstream, unsigned))memory_driver_symbol("cuEventRecordWithFlags_ptsz");
+    auto call = per_thread ? ptsz : legacy;
+    if (!call) return CUDA_ERROR_NOT_INITIALIZED;
+    int client = memory_client_idx();
+    if (client < 0) return call(event, stream, flags);
+    if (per_thread && !stream) stream = CU_STREAM_PER_THREAD;
+    return run_operation(client, stream, [=](CUstream submitted) {
+        CUevent inner;
+        CUresult status = event_handle(event, inner);
+        return status == CUDA_SUCCESS ? call(inner, submitted, flags) : status;
+    });
+}
+
+CUresult CUDAAPI cuEventRecordWithFlags(CUevent event, CUstream stream, unsigned flags) {
+    return handle_cuEventRecordWithFlags(event, stream, flags, false);
+}
+
+CUresult CUDAAPI cuEventRecordWithFlags_ptsz(CUevent event, CUstream stream, unsigned flags) {
+    return handle_cuEventRecordWithFlags(event, stream, flags, true);
+}
+
+CUresult CUDAAPI cuEventQuery(CUevent event) {
+    static CUresult (CUDAAPI *call)(CUevent) =
+        (CUresult (CUDAAPI *)(CUevent))memory_driver_symbol("cuEventQuery");
+    if (!call) return CUDA_ERROR_NOT_INITIALIZED;
+    int client = memory_client_idx();
+    if (client < 0) return call(event);
+    CUevent inner;
+    CUresult result = event_handle(event, inner);
+    return result == CUDA_SUCCESS ? call(inner) : result;
+}
+
+CUresult CUDAAPI cuEventSynchronize(CUevent event) {
+    static CUresult (CUDAAPI *call)(CUevent) =
+        (CUresult (CUDAAPI *)(CUevent))memory_driver_symbol("cuEventSynchronize");
+    if (!call) return CUDA_ERROR_NOT_INITIALIZED;
+    int client = memory_client_idx();
+    if (client < 0) return call(event);
+    CUevent inner;
+    CUresult result = event_handle(event, inner);
+    return result == CUDA_SUCCESS ? call(inner) : result;
+}
 
 /*
 	cuGetProcAddress is ACTUALLY where we redirect driver APIs.
@@ -858,6 +1128,25 @@ static const unsigned all_paths = both_proc | Dlsym;
 
 // CUDA can resolve one query name to different exported ABIs or stream variants.
 static const HookEntry driver_hooks[] = {
+    {"cuStreamCreate", "cuStreamCreate", (void*)cuStreamCreate, all_paths},
+    {"cuStreamCreateWithPriority", "cuStreamCreateWithPriority", (void*)cuStreamCreateWithPriority, all_paths},
+    {"cuStreamDestroy", "cuStreamDestroy", (void*)cuStreamDestroy_legacy, all_paths},
+    {"cuStreamDestroy", "cuStreamDestroy_v2", (void*)cuStreamDestroy_v2, all_paths},
+    {"cuStreamQuery", "cuStreamQuery", (void*)cuStreamQuery, all_paths},
+    {"cuStreamQuery", "cuStreamQuery_ptsz", (void*)cuStreamQuery_ptsz, all_paths},
+    {"cuStreamSynchronize", "cuStreamSynchronize", (void*)cuStreamSynchronize, all_paths},
+    {"cuStreamSynchronize", "cuStreamSynchronize_ptsz", (void*)cuStreamSynchronize_ptsz, all_paths},
+    {"cuStreamWaitEvent", "cuStreamWaitEvent", (void*)cuStreamWaitEvent, all_paths},
+    {"cuStreamWaitEvent", "cuStreamWaitEvent_ptsz", (void*)cuStreamWaitEvent_ptsz, all_paths},
+    {"cuEventCreate", "cuEventCreate", (void*)cuEventCreate, all_paths},
+    {"cuEventDestroy", "cuEventDestroy", (void*)cuEventDestroy_legacy, all_paths},
+    {"cuEventDestroy", "cuEventDestroy_v2", (void*)cuEventDestroy_v2, all_paths},
+    {"cuEventQuery", "cuEventQuery", (void*)cuEventQuery, all_paths},
+    {"cuEventRecord", "cuEventRecord", (void*)cuEventRecord, all_paths},
+    {"cuEventRecord", "cuEventRecord_ptsz", (void*)cuEventRecord_ptsz, all_paths},
+    {"cuEventRecordWithFlags", "cuEventRecordWithFlags", (void*)cuEventRecordWithFlags, all_paths},
+    {"cuEventRecordWithFlags", "cuEventRecordWithFlags_ptsz", (void*)cuEventRecordWithFlags_ptsz, all_paths},
+    {"cuEventSynchronize", "cuEventSynchronize", (void*)cuEventSynchronize, all_paths},
     {"cuMemAlloc", "cuMemAlloc_v2", (void*)cuMemAlloc, all_paths},
     {"cuMemAllocHost", "cuMemAllocHost_v2", (void*)cuMemAllocHost, all_paths},
     {"cuMemHostAlloc", "cuMemHostAlloc", (void*)cuMemHostAlloc, all_paths},
@@ -867,9 +1156,9 @@ static const HookEntry driver_hooks[] = {
     {"cuLibraryGetModule", "cuLibraryGetModule", (void*)cuLibraryGetModule, both_proc},
     {"cuLibraryUnload", "cuLibraryUnload", (void*)cuLibraryUnload, all_paths},
     {"cuLaunchKernel", "cuLaunchKernel", (void*)cuLaunchKernel, all_paths},
-    {"cuLaunchKernel", "cuLaunchKernel_ptsz", (void*)cuLaunchKernel_ptsz, both_proc},
-    {"cuLaunchKernelEx", "cuLaunchKernelEx", (void*)cuLaunchKernelEx, ProcV1},
-    {"cuLaunchKernelEx", "cuLaunchKernelEx_ptsz", (void*)cuLaunchKernelEx_ptsz, ProcV1},
+    {"cuLaunchKernel", "cuLaunchKernel_ptsz", (void*)cuLaunchKernel_ptsz, all_paths},
+    {"cuLaunchKernelEx", "cuLaunchKernelEx", (void*)cuLaunchKernelEx, all_paths},
+    {"cuLaunchKernelEx", "cuLaunchKernelEx_ptsz", (void*)cuLaunchKernelEx_ptsz, all_paths},
     {"cuGraphLaunch", "cuGraphLaunch", (void*)cuGraphLaunch, ProcV1},
     {"cuLaunchCooperativeKernel", "cuLaunchCooperativeKernel", (void*)cuLaunchCooperativeKernel, ProcV1},
     {"cuGetProcAddress", "cuGetProcAddress", (void*)my_cuGetProcAddress, ProcV2 | Dlsym},

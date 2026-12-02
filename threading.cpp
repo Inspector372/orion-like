@@ -232,13 +232,13 @@ void create_streams() {
 	sched_streams = (cudaStream_t**)malloc((THREAD_NUM) * sizeof(cudaStream_t*));
 	for(int i = 0; i < THREAD_NUM - 1; i++) {
 		sched_streams[i] = (cudaStream_t*)malloc(sizeof(cudaStream_t));
-		cudaStreamCreateWithPriority(sched_streams[i], cudaStreamNonBlocking, *lp);
+		cudaStreamCreateWithPriority(sched_streams[i], cudaStreamDefault, *lp);
 	}
 	sched_streams[THREAD_NUM - 1] = (cudaStream_t*)malloc(sizeof(cudaStream_t));
 	if(*lp == *hp)
-		cudaStreamCreateWithPriority(sched_streams[THREAD_NUM - 1], cudaStreamNonBlocking, *hp);
+		cudaStreamCreateWithPriority(sched_streams[THREAD_NUM - 1], cudaStreamDefault, *hp);
 	else
-		cudaStreamCreateWithPriority(sched_streams[THREAD_NUM - 1], cudaStreamNonBlocking, *hp - 1);
+		cudaStreamCreateWithPriority(sched_streams[THREAD_NUM - 1], cudaStreamDefault, *hp - 1);
 
  
 	cudaStreamCreateWithPriority(&metadata_pass_stream, cudaStreamNonBlocking, *hp);
@@ -270,8 +270,7 @@ void assign_launch() {
 
 
 /*
-	for now, the scheduler runs in round-robin fashion.
-	no priority, no streams, just running.
+	Process one operation per client turn. Stream tokens preserve submission order.
 */
 void* scheduler(void* scarg) {
     scheduler_arg* args = (scheduler_arg*)scarg;
@@ -302,6 +301,10 @@ void* scheduler(void* scarg) {
     assert(actual_cuMemFreeHost != NULL);
 
 	int turn = 0;
+    void (*register_stream)(int, CUstream) =
+        (void (*)(int, CUstream))dlsym(klib, "register_client_stream");
+    assert(register_stream);
+    for (int i = 0; i < THREAD_NUM; ++i) register_stream(i, *sched_streams[i]);
     pthread_mutex_lock(&start_mutex);
     ready = true;
     pthread_cond_broadcast(&start_cond);
@@ -344,7 +347,14 @@ void* scheduler(void* scarg) {
 		if(!(*default_queue[turn]).empty()) {
 			// We should delay popping until the end of the execution,
 			// otherwise the client will proceed and may invaildate some arguments.
-			queue_record qrecord = (*default_queue[turn]).front();
+			queue_record qrecord = default_queue[turn]->front();
+            launch_queue* slot = nullptr;
+            if (qrecord.type == RECORD_STREAM_ENTRY) {
+                slot = qrecord.data.stream_queue;
+                qrecord = slot->work_queue.front();
+            }
+            CUstream stream = slot ? slot->inner_stream : qrecord.requested_stream;
+            if (stream == CU_STREAM_PER_THREAD) stream = *sched_streams[turn];
 			pthread_mutex_unlock(default_queue_mutex[turn]);
 
 			switch(qrecord.type) {
@@ -410,7 +420,7 @@ void* scheduler(void* scarg) {
 					CUresult result;
 	
 					pthread_mutex_lock(context_sync_mutex);
-					result = (*actual_cuLaunchKernel)(record.f, record.gridDimX, record.gridDimY, record.gridDimZ, record.blockDimX, record.blockDimY, record.blockDimZ, record.sharedMemBytes, *sched_streams[turn], record.kernelParams, record.extra);
+					result = (*actual_cuLaunchKernel)(record.f, record.gridDimX, record.gridDimY, record.gridDimZ, record.blockDimX, record.blockDimY, record.blockDimZ, record.sharedMemBytes, stream, record.kernelParams, record.extra);
 					if(result != CUDA_SUCCESS) {
 						fprintf(stderr, "kernel launch error : %d\n", result);
 						std::exit(1);
@@ -420,7 +430,7 @@ void* scheduler(void* scarg) {
 					}
 					pthread_mutex_unlock(context_sync_mutex);
 					
-					cudaEventRecord(launch_finish_event, *sched_streams[turn]);
+					cudaEventRecord(launch_finish_event, stream);
 					if(NO_WRAPPER != 1) {
 						release_queue_insert(last_key, launch_finish_event);
 					}
@@ -442,7 +452,7 @@ void* scheduler(void* scarg) {
 
 					CUresult result;
 					pthread_mutex_lock(context_sync_mutex);
-					record.config.hStream = (CUstream)*sched_streams[turn];
+					record.config.hStream = (CUstream)stream;
 					result = (*actual_cuLaunchKernelEx)(&(record.config), record.f, record.kernelParams, record.extra);
 					if(result != CUDA_SUCCESS) {
 						fprintf(stderr, "kernelEx launch error : %d\n", result);
@@ -453,7 +463,7 @@ void* scheduler(void* scarg) {
 					}
 					pthread_mutex_unlock(context_sync_mutex);
 					
-					cudaEventRecord(launch_finish_event, *sched_streams[turn]);
+					cudaEventRecord(launch_finish_event, stream);
 					if(NO_WRAPPER != 1) {
 						release_queue_insert(last_key, launch_finish_event);
 					}
@@ -462,17 +472,13 @@ void* scheduler(void* scarg) {
 				}
 				break;
 
-				case RECORD_CUDAEVENT: {
-					record_cudaEvent record_event = qrecord.data.r_cudaEvent;
-					// fprintf(stderr, "event recorded for #%d\n", turn);
-					if (cudaEventRecord(record_event.event, *sched_streams[turn]) != cudaSuccess) {
-                        // fprintf(stderr, "Scheduler event record failed\n");
-                        std::exit(EXIT_FAILURE);
-                    }
-				}
-				break;
+				case RECORD_OPERATION: {
+                    driver_operation* op = qrecord.data.operation;
+                    op->result = op->submit(stream);
+                    break;
+                }
 
-				case RECORD_CUDAMEMSET: {
+                case RECORD_CUDAMEMSET: {
 					record_cudaMemset record_event = qrecord.data.r_cudaMemset;
 
 					if (actual_cudaMemset(record_event.devPtr, record_event.value, record_event.count) != cudaSuccess) {
@@ -483,10 +489,9 @@ void* scheduler(void* scarg) {
 				break;
 
 				case RECORD_CUDAMEMSETASYNC: {
-					// We use synchronous version... for now.
 					record_cudaMemsetAsync record_event = qrecord.data.r_cudaMemsetAsync;
 
-					if (actual_cudaMemset(record_event.devPtr, record_event.value, record_event.count) != cudaSuccess) {
+					if (actual_cudaMemsetAsync(record_event.devPtr, record_event.value, record_event.count, stream) != cudaSuccess) {
                         fprintf(stderr, "Scheduler memsetAsync record failed\n");
                         std::exit(EXIT_FAILURE);
                     }
@@ -504,10 +509,9 @@ void* scheduler(void* scarg) {
 				break;
 
 				case RECORD_CUDAMEMCPYASYNC: {
-					// We use synchronous version... for now.
 					record_cudaMemcpyAsync record_event = qrecord.data.r_cudaMemcpyAsync;
 
-					if (actual_cudaMemcpy(record_event.dst, record_event.src, record_event.count, record_event.kind) != cudaSuccess) {
+					if (actual_cudaMemcpyAsync(record_event.dst, record_event.src, record_event.count, record_event.kind, stream) != cudaSuccess) {
                         fprintf(stderr, "Scheduler memcpy record failed\n");
                         std::exit(EXIT_FAILURE);
                     }
@@ -519,7 +523,9 @@ void* scheduler(void* scarg) {
                     std::exit(EXIT_FAILURE);
 			}
 			pthread_mutex_lock(default_queue_mutex[turn]);
-			(*default_queue[turn]).pop();
+			if (slot) slot->work_queue.pop();
+            (*default_queue[turn]).pop();
+            if (qrecord.done) qrecord.done->set_value();
 			pthread_mutex_unlock(default_queue_mutex[turn]);
 
 
