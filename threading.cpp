@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <iostream>
 #include <queue>
+#include <list>
 #include <cstring>
 #include <time.h>
 #include <assert.h>
@@ -58,10 +59,25 @@ void* klib;
 
 
 /*
-	Kernel Queue.
+	Operation queue.
+	'Signal' between the scheduler and client.
+	This should not be incorportated to default_queue, we don't want that.
+*/
+queue<operation>** operation_queue;
+pthread_mutex_t** operation_queue_mutex;
+
+/*
+	Default launch Queue.
 */
 queue<queue_record>** default_queue;
 pthread_mutex_t** default_queue_mutex;
+
+
+/*
+	Launch Queue.
+
+*/
+list<launch_queue_t> launch_queue[THREAD_NUM];
 
 /*	
 	Clients wait until registration and scheduler setup are complete.

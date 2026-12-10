@@ -108,10 +108,24 @@ int get_idx() {
 	return idx;
 }
 
+/*
+    Need to be modified later.
+*/
 void block(int idx, pthread_mutex_t** mutexes, queue<queue_record>** kqueues) {
 	while (1) {
 		pthread_mutex_lock(mutexes[idx]);
 		volatile int sz = kqueues[idx]->size();
+		pthread_mutex_unlock(mutexes[idx]);
+		if (sz==0)
+			break;
+	}
+}
+
+
+void block_on_operation(int idx, pthread_mutex_t** mutexes, queue<operation>** oqueues) {
+	while (1) {
+		pthread_mutex_lock(mutexes[idx]);
+		volatile int sz = oqueues[idx]->size();
 		pthread_mutex_unlock(mutexes[idx]);
 		if (sz==0)
 			break;
@@ -743,29 +757,138 @@ CUresult cuStreamSetAttribute ( CUstream hStream, CUstreamAttrID attr, const CUs
 
     To reduce discrepancy between actual cuda API and hooked API,
     and minimize overhead of putting another layer of virtualization using other record of cuEvent,
-    we use this approach:
-    1. cuStreamCreate() queues STREAM_CREATE[client_idx, Flags] on operation queue.
-    2. blocks until the scheduler has finished the STREAM_CREATE operation.
-    3. scheduler receives STREAM_CREATE[client_idx, Flags].
-    4. scheduler allocates a launch queue in static launch queue array, at T'th slot.
-        launch queue calls real_cuStreamCreate() to create inner stream.
-    (5. scheduler picks a random number pseudo_stream, and makes a mapping structure pseudo_stream -> T.)
-    5. scheduler picks pseudo_stream = T.
-    6. scheduler wakes up the thread and give the value T.
-    7. client sets *phStream = T and return.
-
+    we use 'operation queue' to transfer information.
     scheduler feeds the launch queue entry into the inner_stream only.
 
-    cuStreamQuery() checks both launch queue and inner stream.
-    cuStreamSynchronize() checks the launch queue, waits until it's empty, then it calls real_cuStreamSynchronize() on inner stream.
-    cuStreamWaitEvent(): On inspect.
-    cuEventCreate(), cuEventDestroy() works same.
-    cuEventRecord(): On inspect.
-    cuEventSynchronize(): On inspect.
+    CAVEAT: all direct calls for 'real' functions of cuda API at client side
+            must be moved to the scheduler side eventually, using operation queue.
+            This is postponed, but need to be done if client and scheduler is on different context.
+
+    cuStreamCreate(phStream, Flags):
+        1. in its operation queue, enqueue OP_STREAM_CREATE{client_idx, Flags, *stream_num}.
+        2. block until operation queue is empty.
+        {
+            scheduler:
+            1. push back a new entry in launch_queue[client_idx].
+            2. call real_cuStreamCreate(..., Flags) to create inner_stream.
+            3. picks pseudo_stream_num = inner_stream;
+            4. set *stream_num = pseudo_stream_num.
+        }
+        3. set *phStream = *stream_num and return.
+
+    cuStreamDestroy(hStream):
+        1. in its operation queue, enqueue OP_STREAM_DESTROY{client_idx, hStream}.
+        2. block until operation queue is empty.
+        {
+            scheduler:
+            1. find the entry that entry.inner_stream == hStream in launch_queue[client_idx].
+            2. if entry is not empty, just return until it's flushed.
+            3. call real_cuStreamDestroy(entry.inner_stream).
+        }
+        3. return.
+
+    cudaMemcpyAsync(..., stream) + equivalent Async APIs:
+        1. search launch_queue[client_idx] and check if current_entry.pseudo_stream_num == stream.
+        2. if search hit, enqueue CUDAMEMCPYASYNC there.
+           if miss, cudaErrorInvalidResourceHandle is returned.
+        3. other semantics are same as cudaMemcpy().
+
+    cuStreamQuery(hStream):
+        1. search launch_queue[client_idx] and check if current_entry.pseudo_stream_num == hStream.
+        2. if miss, CUDA_ERROR_INVALID_HANDLE is returned.
+        3. check if current_entry is empty. if it's not, CUDA_ERROR_NOT_READY is returned.
+        4. call real_cuStreamQuery() on current_entry.inner_stream. return the value.
+    
+    cuStreamSynchronize(hStream):
+        1. search launch_queue[client_idx] and check if current_entry.pseudo_stream_num == hStream.
+        2. if miss, CUDA_ERROR_INVALID_HANDLE is returned.
+        3. check if current_entry is empty. if it's not, wait.
+        4. call real_cuStreamSynchronize() on current_entry.inner_stream. return the value.
+
+    cuEventCreate(phEvent, Flags):
+        * it does not create an actual event *
+        1. in its operation queue, enqueue OP_EVENT_CREATE{Flags, *event_num}
+        2. block until operation queue is empty.
+        {
+            scheduler:
+            1. picks a random number pseudo_event_num.
+            2. push [pseudo_event_num -> event_status] in event_status_table
+            3. set *event_num = pseudo_stream_num.
+        }
+        3. set *phEvent = *event_num and return.
+
+    cuEventDestroy(hEvent):
+        1. in its operation queue, enqueue OP_EVENT_DESTROY{hEvent}
+        2. block until operation queue is empty.
+        {
+            scheduler:
+            1. delete [pseudo_event_num -> _] in event_status_table 
+        }
+        3. return.
+
+    cuEventRecord(hEvent, hStream):
+        1. search launch_queue[client_idx] and check if current_entry.pseudo_stream_num == hStream.
+        2. if search hit, allocate a new event_instance with count = 0, done = false,
+           and enqueue CUEVENTRECORD{hEvent, event_instance} there.
+           if miss, CUDA_ERROR_INVALID_HANDLE is returned.
+        3. if there is [hEvent -> prev_event_instance] in event_instance_table,
+           prev_event_instance is destroyed when prev_event_instance.count = 0 and done = true.
+        4. insert [hEvent -> event_instance] in event_instance_table, replacing values before.
+
+        {
+            scheduler:
+            When it encounters CUEVENTRECORD{hEvent, event_instance} at entry,
+            1. call real_cuEventCreate(*inner_event, event_status_table[hEvent])
+            2. event_instance.inner_event = inner_event. 
+            3. call real_cuEventRecord(inner_event, entry.inner_stream)
+            4. event_instance.done = true
+            5. if event_instance.done == true && event_instance.count == 0 && event_instance_table[hEvent] != event_instance, destroy it.
+        }
+
+    cuEventSynchronize(hEvent):
+        1. search event_instance = event_instance_table[hEvent].
+        2. if event_instance_table contains [hEvent -> event_instance], then increase event_instance.count by 1.
+           Start blocking, until event_instance.done = true.
+        3. if event_instance.done = true, then decrease event_instance.count by 1.
+        4. if event_instance.done == true && event_instance.count == 0 && event_instance_table[hEvent] != event_instance, destroy it.
+        5. call real_cuEventSynchronize(event_instance.inner_event).
+
+    cuStreamWaitEvent(hStream, hEvent, Flags):
+        ** Makes all future work submitted to hStream wait for all work captured in hEvent.
+        1. search launch_queue[client_idx] and check if current_entry.pseudo_stream_num == hStream.
+        2. if search hit, find event_instance = event_instance_table[hEvent].
+           and enqueue CUSTREAMWAITEVENT{event_instance}.
+           increase event_instance.count by 1.
+           if miss, CUDA_ERROR_INVALID_HANDLE is returned.
+        3. return.
+
+        {
+            scheduler:
+            When it encounters CUSTREAMWAITEVENT{event_instance} at entry,
+            * future works at 'entry' stream must wait for works submitted before 'event_instance' *
+            1. skip the stream if event_instance.done == false.
+            2. corresponding CUEVENTRECORD{hEvent, event_instance} records inner_event.
+            3. if event_instance.done == true,
+               call cuStreamWaitEvent(entry.inner_stream, event_instance.inner_event, event_instance.Flags).
+               decrease event_instance.count by 1.
+            4. if event_instance.done == true && event_instance.count == 0 && event_instance_table[hEvent] != event_instance, destroy it.
+        }
+        
+
+
+    ** Anomaly of event overloading by only one inner event:
+        1. cuEventRecord(E, S1) is called.
+        2. cuEventRecord(E, S2) is called.
+        3. Q2 of S2 meets CUEVENTRECORD{_, E} and calls real_cuEventRecord(E, S2.inner).
+        4. Then Q1 of S1 meets CUEVENTRECORD{_, E} and calls real_cuEventRecord(E, S1.inner).
+        5. Later cuEventSynchronize(E) is executed like cuEventRecord(E of S1), which is incorrect.
+        
+        This observation makes a need for separate event creation per every cuEventRecord() call.
 */
+
 /*
 CUresult cuStreamCreate(CUstream* phStream, unsigned int Flags) {
-
+    
 }
 
 CUresult cuStreamCreateWithPriority(CUstream* phStream, unsigned int flags, int priority) {
@@ -789,7 +912,6 @@ CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
 
 }
 */
-
 
 /*
     Event management APIs.

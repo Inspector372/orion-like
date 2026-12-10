@@ -1,6 +1,38 @@
+
 #define NO_WRAPPER 0
 
 #define THREAD_NUM 9
+
+enum operation_type {
+	OP_STREAM_CREATE,
+	OP_STREAM_DESTROY,
+	OP_OTHERS
+};
+
+typedef struct operation_stream_create {
+	size_t client_idx;
+	unsigned int Flags;
+	size_t* actual_stream;
+} operation_stream_create;
+
+typedef struct operation_stream_delete {
+	size_t client_idx;
+	
+
+} operation_stream_delete;
+
+union operation_data {
+	operation_stream_create o_stream_create;
+	operation_stream_delete o_stream_delete;
+
+	operation_data() {}
+	~operation_data(){};
+};
+
+typedef struct operation {
+	enum operation_type type;
+	union operation_data data;
+} operation;
 
 enum record_type {
 	RECORD_CULAUNCHKERNEL,
@@ -17,7 +49,7 @@ enum record_type {
 	RECORD_CUMEMHOSTALLOC,
 	RECORD_CUMEMFREE,
 	RECORD_CUMEMFREEHOST,
-	OTHERS
+	RECORD_OTHERS
 };
 
 typedef struct record_cuLaunchKernel {
@@ -148,8 +180,18 @@ typedef struct queue_record {
 
 
 
-typedef struct launch_queue {
-	cuStream inner_stream;
-	queue<queue_record>* work_queue;
+typedef struct launch_queue_t {
+	CUstream inner_stream;
+	CUstream pseudo_stream_num; // Currently same as inner_stream;
+	std::queue<queue_record>* work_queue;
 	pthread_mutex_t* work_queue_mutex;
-} launch_queue;
+} launch_queue_t;
+
+
+typedef struct event_instance_t {
+	CUevent inner_event;
+	CUevent pseudo_event_num; // DIFFERENT from inner_event;
+	pthread_mutex_t mutex;
+	int count;
+	bool done;
+} event_instance_t;
