@@ -12,13 +12,12 @@ enum operation_type {
 typedef struct operation_stream_create {
 	size_t client_idx;
 	unsigned int Flags;
-	size_t* actual_stream;
+	CUstream* stream_num;
 } operation_stream_create;
 
 typedef struct operation_stream_destroy {
 	size_t client_idx;
-	
-
+	CUstream hStream;
 } operation_stream_destroy;
 
 union operation_data {
@@ -187,6 +186,7 @@ typedef struct queue_record {
 typedef struct launch_queue_t {
 	CUstream inner_stream;
 	CUstream pseudo_stream_num; // Currently same as inner_stream;
+	bool destroy; // used for asyncronous destroy.
 	std::queue<queue_record> work_queue;
 	pthread_mutex_t work_queue_mutex;
 } launch_queue_t;

@@ -52,11 +52,16 @@ CUresult (*actual_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsign
 CUresult (*actual_cuLaunchKernelEx)(const CUlaunchConfig*, CUfunction, void**, void**);
 CUresult (*actual_cuFuncGetParamInfo)(CUfunction, size_t, size_t*, size_t*);
 
-CUresult (CUDAAPI *actual_cuMemAlloc)(CUdeviceptr*, size_t);
-CUresult (CUDAAPI *actual_cuMemAllocHost)(void**, size_t);
-CUresult (CUDAAPI *actual_cuMemHostAlloc)(void**, size_t, unsigned int);
-CUresult (CUDAAPI *actual_cuMemFree)(CUdeviceptr);
-CUresult (CUDAAPI *actual_cuMemFreeHost)(void*);
+CUresult (*actual_cuMemAlloc)(CUdeviceptr*, size_t);
+CUresult (*actual_cuMemAllocHost)(void**, size_t);
+CUresult (*actual_cuMemHostAlloc)(void**, size_t, unsigned int);
+CUresult (*actual_cuMemFree)(CUdeviceptr);
+CUresult (*actual_cuMemFreeHost)(void*);
+
+// TODO: add those to variables_setup().
+CUresult (*actual_cuStreamCreate)(CUstream*, unsigned int);
+CUresult (*actual_cuStreamCreateWithPriority)(CUstream*, unsigned int, int);
+CUresult (*actual_cuStreamDestroy)(CUstream);
 
 /*
 	hooking.cpp.
@@ -77,9 +82,11 @@ operation_queue_t** operation_queue;
 launch_queue_t** default_queue;
 
 /*
-	(Supplementary) launch Queue.
+	(Supplementary) launch Queue,
+	and its mutex(not the mutex for work_queue inside launch queue!)
 */
-list<launch_queue_t>** launch_queue;
+list<launch_queue_t*>** launch_queue;
+pthread_mutex_t** launch_queue_mutex;
 
 /*	
 	Clients wait until registration and scheduler setup are complete.
@@ -227,14 +234,23 @@ void variables_setup() {
 	for (int i = 0; i < THREAD_NUM; i++) {
 		default_queue[i] = new launch_queue_t();
 		pthread_mutex_init(&(default_queue[i]->work_queue_mutex), NULL);
+		default_queue[i]->destroy = false;
 	}
 
-	void* (*get_launch_queue_ptr)(void)  = (void* (*)(void))dlsym(klib, "get_launch_queue_ptr");
-	list<launch_queue_t>*** launch_queue_ptr = (list<launch_queue_t>***)get_launch_queue_ptr();
-	*launch_queue_ptr = (list<launch_queue_t>**)malloc(THREAD_NUM * sizeof(list<launch_queue_t>*));
+	void* (*get_launch_queue_ptr)(void) = (void* (*)(void))dlsym(klib, "get_launch_queue_ptr");
+	list<launch_queue_t*>*** launch_queue_ptr = (list<launch_queue_t*>***)get_launch_queue_ptr();
+	*launch_queue_ptr = (list<launch_queue_t*>**)malloc(THREAD_NUM * sizeof(list<launch_queue_t*>*));
 	launch_queue = *launch_queue_ptr;
 	for (int i = 0; i < THREAD_NUM; i++) {
-		launch_queue[i] = new list<launch_queue_t>();
+		launch_queue[i] = new list<launch_queue_t*>();
+	}
+
+	pthread_mutex_t*** launch_queue_mutex_ptr = (pthread_mutex_t***)dlsym(klib, "launch_queue_mutex");
+	*launch_queue_mutex_ptr = (pthread_mutex_t**)malloc(THREAD_NUM * sizeof(pthread_mutex_t*));
+	launch_queue_mutex = *launch_queue_mutex_ptr;
+	for (int i = 0; i < THREAD_NUM; i++) {
+		launch_queue_mutex[i] = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+		pthread_mutex_init(launch_queue_mutex[i], NULL);
 	}
 
 	// 2. no-hook switch.
@@ -314,7 +330,18 @@ void* scheduler(void* scarg) {
     fprintf(stderr, "scheduler init...\n");
 
     while (true) {
-		// reap every possible event in the release queue, and call hash_delete.
+		// We assume that clients finish all of their submitted job before returning.
+		// TODO: track the client who is done,
+		// 		 and reap the resources used by them.
+        if (clients_done.load() == THREAD_NUM) {
+            return nullptr;
+        }
+
+		/*
+			Process of release queues.
+			reap every possible event in the release queue, and call hash_delete.
+			TODO: make this lightweight.
+		*/
 		if(NO_WRAPPER != 1) {
 			for(int i = 0; i < RELEASE_QUEUE_LENGTH; i++) {
 			if(release_queue[i].key != 0) {
@@ -331,15 +358,104 @@ void* scheduler(void* scarg) {
 			}
 
 		}
+
+		/*
+			Process of stream(and event?) reapers.
+			rotate around all launch queue and reap the stream with empty queue and destroy = true.
+		*/
+		for(int i = 0; i < THREAD_NUM; i++) {
+			pthread_mutex_lock(launch_queue_mutex[i]);
+			for(auto it = (*launch_queue[i]).begin(); it != (*launch_queue[i]).end(); ) {
+				pthread_mutex_lock(&((*it)->work_queue_mutex));
+				if((*it)->work_queue.empty() && (*it)->destroy) {
+					actual_cuStreamDestroy((*it)->inner_stream);
+					delete *it;
+					it = (*launch_queue[i]).erase(it);
+					// TODO: eliminate elem from launch_queue.
+				} else {
+					it++;
+				}
+				pthread_mutex_unlock(&((*it)->work_queue_mutex));
+			}
+			pthread_mutex_unlock(launch_queue_mutex[i]);
+		}
+
+		/*
+			Process of operation queues.
+		*/
+		for(int i = 0; i < THREAD_NUM; i++) {
+			pthread_mutex_lock(&operation_queue[i]->work_queue_mutex);
+			if(!operation_queue[i]->work_queue.empty()) {
+				operation orecord = (operation_queue[i]->work_queue).front();
+				pthread_mutex_unlock(&operation_queue[i]->work_queue_mutex);
+
+				switch(orecord.type) {
+
+					case OP_STREAM_CREATE: {
+						operation_stream_create o_create = orecord.data.o_stream_create; 
+						
+						launch_queue_t* new_launch_queue = new launch_queue_t();
+						pthread_mutex_init(&new_launch_queue->work_queue_mutex, NULL);
+						actual_cuStreamCreate(&new_launch_queue->inner_stream, o_create.Flags);
+						new_launch_queue->pseudo_stream_num = new_launch_queue->inner_stream;
+						new_launch_queue->destroy = false;
+
+						pthread_mutex_lock(launch_queue_mutex[o_create.client_idx]);
+						launch_queue[o_create.client_idx]->push_back(new_launch_queue);
+						pthread_mutex_unlock(launch_queue_mutex[o_create.client_idx]);
+
+						*o_create.stream_num = new_launch_queue->pseudo_stream_num;
+					}
+					
+
+					break;
+
+					case OP_STREAM_DESTROY: {
+						operation_stream_destroy o_destroy = orecord.data.o_stream_destroy; 
+
+						launch_queue_t* target_queue = NULL;
+						pthread_mutex_lock(launch_queue_mutex[o_destroy.client_idx]);
+						for(launch_queue_t* elem : *launch_queue[o_destroy.client_idx]) {
+							pthread_mutex_lock(&elem->work_queue_mutex);
+								if(elem->pseudo_stream_num == o_destroy.hStream) {
+								target_queue = elem;
+								pthread_mutex_unlock(&elem->work_queue_mutex);
+								break;
+							}
+							pthread_mutex_unlock(&elem->work_queue_mutex);
+						}
+						pthread_mutex_unlock(launch_queue_mutex[o_destroy.client_idx]);
+
+						// TODO: may need to pass state if such stream does not exist!
+						if(target_queue != NULL) {
+							pthread_mutex_lock(&target_queue->work_queue_mutex);
+							target_queue->destroy = true;
+							pthread_mutex_unlock(&target_queue->work_queue_mutex);
+						}
+
+					}
+
+					break;
+
+					case OP_OTHERS:
+					default:
+					fprintf(stderr, "Error: unknown operation record type\n");
+                    std::exit(EXIT_FAILURE);
+				}
+
+				pthread_mutex_lock(&operation_queue[i]->work_queue_mutex);
+				operation_queue[i]->work_queue.pop();
+			}
+			pthread_mutex_unlock(&operation_queue[i]->work_queue_mutex);
+
+		}
+
 		
 
-        // We assume that clients finish all of their submitted job before returning.
-		// TODO: track the client who is done,
-		// 		 and reap the resources used by them.
-        if (clients_done.load() == THREAD_NUM) {
-            return nullptr;
-        }
-
+        
+		/*
+			Process of default & supplementary launch queues.
+		*/
 		// checks default queue & launch queue of 'turn'.
 		// pop one from one queue, then launch it.
 		launch_queue_t* target_queue = NULL;
@@ -352,14 +468,16 @@ void* scheduler(void* scarg) {
 
 
 		if(target_queue == NULL) {
-			for(launch_queue_t& elem : *launch_queue[turn]) {
-				pthread_mutex_lock(&elem.work_queue_mutex);
-				if(!elem.work_queue.empty()) {
-					target_queue = &elem;
+			pthread_mutex_lock(launch_queue_mutex[turn]);
+			for(launch_queue_t* elem : *launch_queue[turn]) {
+				pthread_mutex_lock(&elem->work_queue_mutex);
+				if(!elem->work_queue.empty()) {
+					target_queue = elem;
 					break;
 				}
-				pthread_mutex_unlock(&elem.work_queue_mutex);
+				pthread_mutex_unlock(&elem->work_queue_mutex);
 			}
+			pthread_mutex_unlock(launch_queue_mutex[turn]);
 		}
 
 		if(target_queue != NULL) {

@@ -75,13 +75,14 @@ operation_queue_t** operation_queue;
 launch_queue_t** default_queue;
 
 /*
-    Pointers for (supplementary) launch queue.
+    Pointers for (supplementary) launch queue and its mutex.
     real instance is defined at threading.cpp.
 */
-list<launch_queue_t>** launch_queue;
+list<launch_queue_t*>** launch_queue;
 extern "C" __attribute__((visibility("default"))) void* get_launch_queue_ptr() {
     return (void*)(&launch_queue);
 }
+pthread_mutex_t** launch_queue_mutex;
 
 
 /*
@@ -144,16 +145,16 @@ void block_on_queue(launch_queue_t* queue) {
     }
 }
 
-
-void block_on_operation(int idx, pthread_mutex_t** mutexes, queue<operation>** oqueues) {
-	while (1) {
-		pthread_mutex_lock(mutexes[idx]);
-		volatile int sz = oqueues[idx]->size();
-		pthread_mutex_unlock(mutexes[idx]);
+void block_on_operation(operation_queue_t* queue) {
+    while (1) {
+        pthread_mutex_lock(&queue->work_queue_mutex);
+        volatile int sz = queue->work_queue.size();
+		pthread_mutex_unlock(&queue->work_queue_mutex);
 		if (sz==0)
 			break;
-	}
+    }
 }
+
 
 /*
 	** intercept part **
@@ -795,8 +796,10 @@ CUresult cuStreamSetAttribute ( CUstream hStream, CUstreamAttrID attr, const CUs
         {
             scheduler:
             1. find the entry that entry.inner_stream == hStream in launch_queue[client_idx].
-            2. if entry is not empty, just return until it's flushed.
-            3. call real_cuStreamDestroy(entry.inner_stream).
+            2. set entry.destroy = true, and further stream operations reject stream operations with this on.
+            
+            reaper in scheduler:
+            3. if its queue is empty, call real_cuStreamDestroy(entry.inner_stream).
         }
         3. return.
 
@@ -900,21 +903,78 @@ CUresult cuStreamSetAttribute ( CUstream hStream, CUstreamAttrID attr, const CUs
         
         This observation makes a need for separate event creation per every cuEventRecord() call.
 */
-/*
+
 CUresult cuStreamCreate(CUstream* phStream, unsigned int Flags) {
-    
+    static CUresult (CUDAAPI *real_cuStreamCreate)(CUstream*, unsigned int) =
+        (CUresult (CUDAAPI *)(CUstream*, unsigned int))memory_driver_symbol("cuStreamCreate");
+    if (real_cuStreamCreate == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuStreamCreate(phStream, Flags);
+
+    CUstream stream_num;
+    operation_stream_create o_create = {idx, Flags, &stream_num};
+    operation_data o_data;
+    o_data.o_stream_create = o_create;
+    operation op = {OP_STREAM_CREATE, o_data};
+
+    pthread_mutex_lock(&operation_queue[idx]->work_queue_mutex);
+    operation_queue[idx]->work_queue.push(op);
+    pthread_mutex_unlock(&operation_queue[idx]->work_queue_mutex);
+
+    block_on_operation(operation_queue[idx]);
+    *phStream = stream_num;
+
+    return CUDA_SUCCESS;
 }
 
 CUresult cuStreamCreateWithPriority(CUstream* phStream, unsigned int flags, int priority) {
+    // we completely ignore priority for now, and it just has same structure with cuStreamCreate.
 
+    static CUresult (CUDAAPI *real_cuStreamCreate)(CUstream*, unsigned int) =
+        (CUresult (CUDAAPI *)(CUstream*, unsigned int))memory_driver_symbol("cuStreamCreate");
+    if (real_cuStreamCreate == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuStreamCreate(phStream, flags);
+
+    CUstream stream_num;
+    operation_stream_create o_create = {idx, flags, &stream_num};
+    operation_data o_data;
+    o_data.o_stream_create = o_create;
+    operation op = {OP_STREAM_CREATE, o_data};
+
+    pthread_mutex_lock(&operation_queue[idx]->work_queue_mutex);
+    operation_queue[idx]->work_queue.push(op);
+    pthread_mutex_unlock(&operation_queue[idx]->work_queue_mutex);
+
+    block_on_operation(operation_queue[idx]);
+    *phStream = stream_num;
+
+    return CUDA_SUCCESS;
 }
 
 CUresult cuStreamDestroy(CUstream hStream) {
+    static CUresult (CUDAAPI *real_cuStreamDestroy)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamDestroy");
+    if (real_cuStreamDestroy == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuStreamDestroy(hStream);
 
+    operation_stream_destroy o_destroy = {idx, hStream};
+    operation_data o_data;
+    o_data.o_stream_destroy = o_destroy;
+    operation op = {OP_STREAM_DESTROY, o_data};
+
+    pthread_mutex_lock(&operation_queue[idx]->work_queue_mutex);
+    operation_queue[idx]->work_queue.push(op);
+    pthread_mutex_unlock(&operation_queue[idx]->work_queue_mutex);
+
+    block_on_operation(operation_queue[idx]);
+
+    return CUDA_SUCCESS;
 }
 
 CUresult cuStreamQuery(CUstream hStream) {
-
+    
 }
 
 CUresult cuStreamSynchronize(CUstream hStream) {
@@ -925,7 +985,7 @@ CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
 
 
 }
-*/
+
 /*
     Event management APIs.
 
@@ -941,7 +1001,6 @@ CUresult cuEventElapsedTime_v2 ( float* pMilliseconds, CUevent hStart, CUevent h
     Essential Event APIs that need to be implemented.
 */ 
 
-/*
 CUresult cuEventCreate(CUevent* phEvent, unsigned int  Flags) {
 
 }
@@ -967,7 +1026,6 @@ CUresult cuEventSynchronize(CUevent hEvent) {
 
 
 }
-*/
 
 /*
 	cuGetProcAddress is ACTUALLY where we redirect driver APIs.
