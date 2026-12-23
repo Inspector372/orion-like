@@ -15,15 +15,15 @@ typedef struct operation_stream_create {
 	size_t* actual_stream;
 } operation_stream_create;
 
-typedef struct operation_stream_delete {
+typedef struct operation_stream_destroy {
 	size_t client_idx;
 	
 
-} operation_stream_delete;
+} operation_stream_destroy;
 
 union operation_data {
 	operation_stream_create o_stream_create;
-	operation_stream_delete o_stream_delete;
+	operation_stream_destroy o_stream_destroy;
 
 	operation_data() {}
 	~operation_data(){};
@@ -33,6 +33,11 @@ typedef struct operation {
 	enum operation_type type;
 	union operation_data data;
 } operation;
+
+typedef struct operation_queue_t {
+	std::queue<operation> work_queue;
+	pthread_mutex_t work_queue_mutex;
+} operation_queue_t;
 
 enum record_type {
 	RECORD_CULAUNCHKERNEL,
@@ -179,12 +184,11 @@ typedef struct queue_record {
 } queue_record;
 
 
-
 typedef struct launch_queue_t {
 	CUstream inner_stream;
 	CUstream pseudo_stream_num; // Currently same as inner_stream;
-	std::queue<queue_record>* work_queue;
-	pthread_mutex_t* work_queue_mutex;
+	std::queue<queue_record> work_queue;
+	pthread_mutex_t work_queue_mutex;
 } launch_queue_t;
 
 

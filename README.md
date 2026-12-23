@@ -248,3 +248,13 @@ cudaStream hooking / Async APIs to behave stream behaviors
 Python frontend support
 
 CudaGraph hook implementation(parallel)
+
+
+
+## Notes on Default Stream Behavior
+
+There are some synchronization that default stream is supposed to do.
+
+https://docs.nvidia.com/cuda/cuda-driver-api/stream-sync-behavior.html
+
+For now, we only implement the blocking behavior.

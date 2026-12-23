@@ -52,6 +52,12 @@ CUresult (*actual_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsign
 CUresult (*actual_cuLaunchKernelEx)(const CUlaunchConfig*, CUfunction, void**, void**);
 CUresult (*actual_cuFuncGetParamInfo)(CUfunction, size_t, size_t*, size_t*);
 
+CUresult (CUDAAPI *actual_cuMemAlloc)(CUdeviceptr*, size_t);
+CUresult (CUDAAPI *actual_cuMemAllocHost)(void**, size_t);
+CUresult (CUDAAPI *actual_cuMemHostAlloc)(void**, size_t, unsigned int);
+CUresult (CUDAAPI *actual_cuMemFree)(CUdeviceptr);
+CUresult (CUDAAPI *actual_cuMemFreeHost)(void*);
+
 /*
 	hooking.cpp.
 */
@@ -63,21 +69,17 @@ void* klib;
 	'Signal' between the scheduler and client.
 	This should not be incorportated to default_queue, we don't want that.
 */
-queue<operation>** operation_queue;
-pthread_mutex_t** operation_queue_mutex;
+operation_queue_t** operation_queue;
 
 /*
 	Default launch Queue.
 */
-queue<queue_record>** default_queue;
-pthread_mutex_t** default_queue_mutex;
-
+launch_queue_t** default_queue;
 
 /*
-	Launch Queue.
-
+	(Supplementary) launch Queue.
 */
-list<launch_queue_t> launch_queue[THREAD_NUM];
+list<launch_queue_t>** launch_queue;
 
 /*	
 	Clients wait until registration and scheduler setup are complete.
@@ -93,16 +95,9 @@ bool ready = false;
 bool* no_hook_thr;
 
 /*
-	Streams for each clients.
-*/
-cudaStream_t** sched_streams;
-
-
-/*
 	Stream for metadata passing / launch blocking APIs.
 */
 cudaStream_t metadata_pass_stream;
-cudaStream_t launch_block_stream;
 
 /*
 	Main's initialized CUDA context, shared by scheduler streams and metadata.
@@ -154,6 +149,9 @@ void* thread_wrapper(void* arg) {
 	so we open it directly and load it into handle.
 */
 void register_functions() {
+    
+	
+	
 	void* handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
 
     // for kernel
@@ -186,79 +184,90 @@ void register_functions() {
 
 	*(void**)(&actual_cudaMemcpyAsync) = dlsym(RTLD_NEXT, "cudaMemcpyAsync");
     assert(actual_cudaMemcpyAsync != nullptr);
-	
 
+	*(void **)(&actual_cuMemAlloc) = actual_dlsym(handle, "cuMemAlloc_v2");
+	assert(actual_cuMemAlloc != NULL);
+
+	*(void **)(&actual_cuMemAllocHost) = actual_dlsym(handle, "cuMemAllocHost_v2");
+	assert(actual_cuMemAllocHost != NULL);
+
+	*(void **)(&actual_cuMemHostAlloc) = actual_dlsym(handle, "cuMemHostAlloc");
+	 assert(actual_cuMemHostAlloc != NULL);
+
+	*(void **)(&actual_cuMemFree) = actual_dlsym(handle, "cuMemFree_v2");
+	assert(actual_cuMemFree != NULL);
+
+	*(void **)(&actual_cuMemFreeHost) = actual_dlsym(handle, "cuMemFreeHost");
+	assert(actual_cuMemFreeHost != NULL);
+    
     // assign hash_insert_callback of libsmctrl.
 	assign_hash_insert((void*)hash_insert);
 
 }
 
+/*
+	Initializes varibles, and set up dynamic links for hooking.cpp.
+*/
+
 void variables_setup() {
 	klib = dlopen("./hooking.so", RTLD_NOW | RTLD_GLOBAL);
 
-	// 1. queue for each thread.
-	queue<queue_record>*** default_queue_ptr = (queue<queue_record>***)dlsym(klib, "default_queue");
-	*default_queue_ptr = (queue<queue_record>**)malloc(THREAD_NUM * sizeof(queue<queue_record>*));
+	// 1. operation queue/default queue/launch queue for each thread.
+	operation_queue_t*** operation_queue_ptr = (operation_queue_t***)dlsym(klib, "operation_queue");
+	*operation_queue_ptr = (operation_queue_t**)malloc(THREAD_NUM * sizeof(operation_queue_t*));
+	operation_queue = *operation_queue_ptr;
+	for (int i = 0; i < THREAD_NUM; i++) {
+		operation_queue[i] = new operation_queue_t();
+		pthread_mutex_init(&(operation_queue[i]->work_queue_mutex), NULL);
+	}
+
+	launch_queue_t*** default_queue_ptr = (launch_queue_t***)dlsym(klib, "default_queue");
+	*default_queue_ptr = (launch_queue_t**)malloc(THREAD_NUM * sizeof(launch_queue_t*));
 	default_queue = *default_queue_ptr;
 	for (int i = 0; i < THREAD_NUM; i++) {
-		(*default_queue_ptr)[i] = new queue<queue_record>();
+		default_queue[i] = new launch_queue_t();
+		pthread_mutex_init(&(default_queue[i]->work_queue_mutex), NULL);
 	}
 
-	// 2. mutexes for queues.
-	pthread_mutex_t*** mutex_ptr = (pthread_mutex_t***)dlsym(klib, "default_queue_mutex");
-	*mutex_ptr = (pthread_mutex_t**)malloc(THREAD_NUM * sizeof(pthread_mutex_t*));
-	default_queue_mutex = *mutex_ptr;
+	void* (*get_launch_queue_ptr)(void)  = (void* (*)(void))dlsym(klib, "get_launch_queue_ptr");
+	list<launch_queue_t>*** launch_queue_ptr = (list<launch_queue_t>***)get_launch_queue_ptr();
+	*launch_queue_ptr = (list<launch_queue_t>**)malloc(THREAD_NUM * sizeof(list<launch_queue_t>*));
+	launch_queue = *launch_queue_ptr;
 	for (int i = 0; i < THREAD_NUM; i++) {
-		default_queue_mutex[i] = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
-		pthread_mutex_init(default_queue_mutex[i], NULL);
+		launch_queue[i] = new list<launch_queue_t>();
 	}
 
-
-	// 4. no-hook switch.
+	// 2. no-hook switch.
 	no_hook_thr = (bool*)dlsym(klib, "no_hook");
 
-	// 5. Setup metadata table.
+	// 3. Setup metadata table.
 	setup_metadata();
 
-
-	// 7. mutex for context synchronization.
+	// 4. mutex for context synchronization.
 	context_sync_mutex = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
 	pthread_mutex_init(context_sync_mutex, NULL);
 	pthread_mutex_t** context_sync_mutex_ptr = (pthread_mutex_t**)dlsym(klib, "context_sync_mutex_thr");
 	*context_sync_mutex_ptr = context_sync_mutex;
-	
 
-	// for now, those are just all. now we can use those variables in hooking.cpp.
 }
 
 /*
-	create THREAD_NUM streams,
-	where the last stream is high priority. (curerntly same as Orion.)
-
-	beside the last stream, we need stream for fake launch.
-	this one got the highest priority.
+	create default streams for each threads.
+	the last thread gets the highest priority, although new launch queue creation ignores it;
+	and no OS-side scheduler priority is reflected on (Since scheduler is round-robin).
 	
 */
-void create_streams() {
+void create_default_streams() {
 	int* lp = (int*)malloc(sizeof(int));
 	int* hp = (int*)malloc(sizeof(int));
 
 	cudaDeviceGetStreamPriorityRange(lp, hp);
 
-	sched_streams = (cudaStream_t**)malloc((THREAD_NUM) * sizeof(cudaStream_t*));
 	for(int i = 0; i < THREAD_NUM - 1; i++) {
-		sched_streams[i] = (cudaStream_t*)malloc(sizeof(cudaStream_t));
-		cudaStreamCreateWithPriority(sched_streams[i], cudaStreamNonBlocking, *lp);
+		cudaStreamCreateWithPriority(&default_queue[i]->inner_stream, cudaStreamNonBlocking, *lp);
 	}
-	sched_streams[THREAD_NUM - 1] = (cudaStream_t*)malloc(sizeof(cudaStream_t));
-	if(*lp == *hp)
-		cudaStreamCreateWithPriority(sched_streams[THREAD_NUM - 1], cudaStreamNonBlocking, *hp);
-	else
-		cudaStreamCreateWithPriority(sched_streams[THREAD_NUM - 1], cudaStreamNonBlocking, *hp - 1);
-
- 
+	cudaStreamCreateWithPriority(&default_queue[THREAD_NUM - 1]->inner_stream, cudaStreamNonBlocking, *hp - 1);
 	cudaStreamCreateWithPriority(&metadata_pass_stream, cudaStreamNonBlocking, *hp);
-	cudaStreamCreateWithPriority(&launch_block_stream, cudaStreamNonBlocking, *hp);
 
 	free(lp);
 	free(hp);
@@ -287,7 +296,7 @@ void assign_launch() {
 
 /*
 	for now, the scheduler runs in round-robin fashion.
-	no priority, no streams, just running.
+	no priority, just running.
 */
 void* scheduler(void* scarg) {
     scheduler_arg* args = (scheduler_arg*)scarg;
@@ -296,26 +305,6 @@ void* scheduler(void* scarg) {
         fprintf(stderr, "Cannot bind scheduler CUDA context: %d\n", (int)context_status);
         std::exit(EXIT_FAILURE);
     }
-
-    void* memory_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-    void* (*memory_dlsym)(void*, const char*) =
-        (void* (*)(void*, const char*))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
-    assert(memory_handle != NULL && memory_dlsym != NULL);
-    CUresult (CUDAAPI *actual_cuMemAlloc)(CUdeviceptr*, size_t) =
-        (CUresult (CUDAAPI *)(CUdeviceptr*, size_t))memory_dlsym(memory_handle, "cuMemAlloc_v2");
-    assert(actual_cuMemAlloc != NULL);
-    CUresult (CUDAAPI *actual_cuMemAllocHost)(void**, size_t) =
-        (CUresult (CUDAAPI *)(void**, size_t))memory_dlsym(memory_handle, "cuMemAllocHost_v2");
-    assert(actual_cuMemAllocHost != NULL);
-    CUresult (CUDAAPI *actual_cuMemHostAlloc)(void**, size_t, unsigned int) =
-        (CUresult (CUDAAPI *)(void**, size_t, unsigned int))memory_dlsym(memory_handle, "cuMemHostAlloc");
-    assert(actual_cuMemHostAlloc != NULL);
-    CUresult (CUDAAPI *actual_cuMemFree)(CUdeviceptr) =
-        (CUresult (CUDAAPI *)(CUdeviceptr))memory_dlsym(memory_handle, "cuMemFree_v2");
-    assert(actual_cuMemFree != NULL);
-    CUresult (CUDAAPI *actual_cuMemFreeHost)(void*) =
-        (CUresult (CUDAAPI *)(void*))memory_dlsym(memory_handle, "cuMemFreeHost");
-    assert(actual_cuMemFreeHost != NULL);
 
 	int turn = 0;
     pthread_mutex_lock(&start_mutex);
@@ -344,24 +333,41 @@ void* scheduler(void* scarg) {
 		}
 		
 
-        // Clients synchronize before returning. Once every producer has finished,
-        // drain all records before stopping. Use an external timeout for hangs.
+        // We assume that clients finish all of their submitted job before returning.
+		// TODO: track the client who is done,
+		// 		 and reap the resources used by them.
         if (clients_done.load() == THREAD_NUM) {
-            bool empty = true;
-            for (int i = 0; i < THREAD_NUM; ++i) {
-                pthread_mutex_lock(default_queue_mutex[i]);
-                empty &= default_queue[i]->empty();
-                pthread_mutex_unlock(default_queue_mutex[i]);
-            }
-            if (empty) return nullptr;
+            return nullptr;
         }
-		// pop one from queue, and assign.
-		pthread_mutex_lock(default_queue_mutex[turn]);
-		if(!(*default_queue[turn]).empty()) {
+
+		// checks default queue & launch queue of 'turn'.
+		// pop one from one queue, then launch it.
+		launch_queue_t* target_queue = NULL;
+
+		pthread_mutex_lock(&default_queue[turn]->work_queue_mutex);
+		if(!(default_queue[turn]->work_queue.empty())) {
+			target_queue = default_queue[turn];
+		}
+		pthread_mutex_unlock(&default_queue[turn]->work_queue_mutex);
+
+
+		if(target_queue == NULL) {
+			for(launch_queue_t& elem : *launch_queue[turn]) {
+				pthread_mutex_lock(&elem.work_queue_mutex);
+				if(!elem.work_queue.empty()) {
+					target_queue = &elem;
+					break;
+				}
+				pthread_mutex_unlock(&elem.work_queue_mutex);
+			}
+		}
+
+		if(target_queue != NULL) {
 			// We should delay popping until the end of the execution,
 			// otherwise the client will proceed and may invaildate some arguments.
-			queue_record qrecord = (*default_queue[turn]).front();
-			pthread_mutex_unlock(default_queue_mutex[turn]);
+			pthread_mutex_lock(&target_queue->work_queue_mutex);
+			queue_record qrecord = (target_queue->work_queue).front();
+			pthread_mutex_unlock(&target_queue->work_queue_mutex);
 
 			switch(qrecord.type) {
 
@@ -426,7 +432,7 @@ void* scheduler(void* scarg) {
 					CUresult result;
 	
 					pthread_mutex_lock(context_sync_mutex);
-					result = (*actual_cuLaunchKernel)(record.f, record.gridDimX, record.gridDimY, record.gridDimZ, record.blockDimX, record.blockDimY, record.blockDimZ, record.sharedMemBytes, *sched_streams[turn], record.kernelParams, record.extra);
+					result = (*actual_cuLaunchKernel)(record.f, record.gridDimX, record.gridDimY, record.gridDimZ, record.blockDimX, record.blockDimY, record.blockDimZ, record.sharedMemBytes, target_queue->inner_stream, record.kernelParams, record.extra);
 					if(result != CUDA_SUCCESS) {
 						fprintf(stderr, "kernel launch error : %d\n", result);
 						std::exit(1);
@@ -436,7 +442,7 @@ void* scheduler(void* scarg) {
 					}
 					pthread_mutex_unlock(context_sync_mutex);
 					
-					cudaEventRecord(launch_finish_event, *sched_streams[turn]);
+					cudaEventRecord(launch_finish_event, target_queue->inner_stream);
 					if(NO_WRAPPER != 1) {
 						release_queue_insert(last_key, launch_finish_event);
 					}
@@ -458,7 +464,7 @@ void* scheduler(void* scarg) {
 
 					CUresult result;
 					pthread_mutex_lock(context_sync_mutex);
-					record.config.hStream = (CUstream)*sched_streams[turn];
+					record.config.hStream = (CUstream)target_queue->inner_stream;
 					result = (*actual_cuLaunchKernelEx)(&(record.config), record.f, record.kernelParams, record.extra);
 					if(result != CUDA_SUCCESS) {
 						fprintf(stderr, "kernelEx launch error : %d\n", result);
@@ -469,7 +475,7 @@ void* scheduler(void* scarg) {
 					}
 					pthread_mutex_unlock(context_sync_mutex);
 					
-					cudaEventRecord(launch_finish_event, *sched_streams[turn]);
+					cudaEventRecord(launch_finish_event, target_queue->inner_stream);
 					if(NO_WRAPPER != 1) {
 						release_queue_insert(last_key, launch_finish_event);
 					}
@@ -481,7 +487,7 @@ void* scheduler(void* scarg) {
 				case RECORD_CUDAEVENT: {
 					record_cudaEvent record_event = qrecord.data.r_cudaEvent;
 					// fprintf(stderr, "event recorded for #%d\n", turn);
-					if (cudaEventRecord(record_event.event, *sched_streams[turn]) != cudaSuccess) {
+					if (cudaEventRecord(record_event.event, target_queue->inner_stream) != cudaSuccess) {
                         // fprintf(stderr, "Scheduler event record failed\n");
                         std::exit(EXIT_FAILURE);
                     }
@@ -534,13 +540,11 @@ void* scheduler(void* scarg) {
 				fprintf(stderr, "Error: unknown record type\n");
                     std::exit(EXIT_FAILURE);
 			}
-			pthread_mutex_lock(default_queue_mutex[turn]);
-			(*default_queue[turn]).pop();
-			pthread_mutex_unlock(default_queue_mutex[turn]);
 
+			pthread_mutex_lock(&target_queue->work_queue_mutex);
+			(target_queue->work_queue).pop();
+			pthread_mutex_unlock(&target_queue->work_queue_mutex);
 
-		} else {
-			pthread_mutex_unlock(default_queue_mutex[turn]);
 		}
 		turn = (turn + 1) % THREAD_NUM;
 	}
@@ -586,10 +590,10 @@ int main(int argc, char** argv) {
 
 	printf("variables_setup done.\n");
 
-	// create THREAD_NUM streams.
-	create_streams();
+	// create THREAD_NUM default streams.
+	create_default_streams();
 	
-	printf("create_streams done.\n");
+	printf("create_default_streams done.\n");
 
 	// Kernel Launch of wrapper and idle kernel, to assign wrapper kernel and idle kernel.
 	// These launches should not be hooked.
