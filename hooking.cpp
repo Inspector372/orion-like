@@ -900,7 +900,7 @@ CUresult cuStreamSetAttribute ( CUstream hStream, CUstreamAttrID attr, const CUs
         
         This observation makes a need for separate event creation per every cuEventRecord() call.
 */
-
+/*
 CUresult cuStreamCreate(CUstream* phStream, unsigned int Flags) {
     
 }
@@ -925,7 +925,7 @@ CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
 
 
 }
-
+*/
 /*
     Event management APIs.
 
@@ -941,7 +941,7 @@ CUresult cuEventElapsedTime_v2 ( float* pMilliseconds, CUevent hStart, CUevent h
     Essential Event APIs that need to be implemented.
 */ 
 
-
+/*
 CUresult cuEventCreate(CUevent* phEvent, unsigned int  Flags) {
 
 }
@@ -967,7 +967,7 @@ CUresult cuEventSynchronize(CUevent hEvent) {
 
 
 }
-
+*/
 
 /*
 	cuGetProcAddress is ACTUALLY where we redirect driver APIs.
