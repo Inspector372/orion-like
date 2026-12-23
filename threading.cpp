@@ -11,6 +11,7 @@
 #include <iostream>
 #include <queue>
 #include <list>
+#include <map>
 #include <cstring>
 #include <time.h>
 #include <assert.h>
@@ -62,6 +63,9 @@ CUresult (*actual_cuMemFreeHost)(void*);
 CUresult (*actual_cuStreamCreate)(CUstream*, unsigned int);
 CUresult (*actual_cuStreamCreateWithPriority)(CUstream*, unsigned int, int);
 CUresult (*actual_cuStreamDestroy)(CUstream);
+CUresult (*actual_cuEventCreate)(CUevent*, unsigned int);
+CUresult (*actual_cuEventRecord)(CUevent, CUstream);
+CUresult (*actual_cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
 
 /*
 	hooking.cpp.
@@ -95,6 +99,14 @@ pthread_mutex_t start_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t start_cond = PTHREAD_COND_INITIALIZER;
 bool ready = false;
 
+/*
+	Tables for event management and its mutexes.
+*/
+map<CUevent, event_status_t>* event_status_table;
+map<CUevent, event_instance_t*>* event_instance_table;
+pthread_mutex_t* event_status_table_mutex;
+pthread_mutex_t* event_instance_table_mutex;
+
 
 /*
 	No hook switch. no_hook at hooking.cpp.
@@ -117,6 +129,11 @@ typedef struct scheduler_arg {
 	Mutex for context synchronization.
 */
 pthread_mutex_t* context_sync_mutex;
+
+/*
+	Integer for pseudo events.
+*/
+static unsigned int event_count = 1;
 
 void hash_insert(uint64_t key, AtomMetaData value) {
 	if(key == 0) {
@@ -156,8 +173,6 @@ void* thread_wrapper(void* arg) {
 	so we open it directly and load it into handle.
 */
 void register_functions() {
-    
-	
 	
 	void* handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
 
@@ -264,6 +279,27 @@ void variables_setup() {
 	pthread_mutex_init(context_sync_mutex, NULL);
 	pthread_mutex_t** context_sync_mutex_ptr = (pthread_mutex_t**)dlsym(klib, "context_sync_mutex_thr");
 	*context_sync_mutex_ptr = context_sync_mutex;
+
+	// 5. Setup event tables and mutexes.
+	void* (*get_event_status_table_ptr)(void) = (void* (*)(void))dlsym(klib, "get_event_status_table_ptr");
+	map<CUevent, event_status_t>** event_status_table_ptr = (map<CUevent, event_status_t>**)get_event_status_table_ptr();
+	*event_status_table_ptr = new map<CUevent, event_status_t>();
+	event_status_table = *event_status_table_ptr;
+
+	void* (*get_event_instance_table_ptr)(void) = (void* (*)(void))dlsym(klib, "get_event_instance_table_ptr");
+	map<CUevent, event_instance_t*>** event_instance_table_ptr = (map<CUevent, event_instance_t*>**)get_event_instance_table_ptr();
+	*event_instance_table_ptr = new map<CUevent, event_instance_t*>();
+	event_instance_table = *event_instance_table_ptr;
+
+	pthread_mutex_t** event_status_table_mutex_ptr = (pthread_mutex_t**)dlsym(klib, "event_status_table_mutex");
+	*event_status_table_mutex_ptr = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+	event_status_table_mutex = *event_status_table_mutex_ptr;
+	pthread_mutex_init(event_status_table_mutex, NULL);
+
+	pthread_mutex_t** event_instance_table_mutex_ptr = (pthread_mutex_t**)dlsym(klib, "event_instance_table_mutex");
+	*event_instance_table_mutex_ptr = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+	event_instance_table_mutex = *event_instance_table_mutex_ptr;
+	pthread_mutex_init(event_instance_table_mutex, NULL);
 
 }
 
@@ -406,8 +442,6 @@ void* scheduler(void* scarg) {
 
 						*o_create.stream_num = new_launch_queue->pseudo_stream_num;
 					}
-					
-
 					break;
 
 					case OP_STREAM_DESTROY: {
@@ -434,7 +468,29 @@ void* scheduler(void* scarg) {
 						}
 
 					}
+					break;
 
+					case OP_EVENT_CREATE: {
+						operation_event_create o_create = orecord.data.o_event_create; 
+
+						CUevent pseudo_event_num = (CUevent)event_count++;
+						event_status_t status = {o_create.Flags};
+
+						pthread_mutex_lock(event_status_table_mutex);
+						(*event_status_table).insert({pseudo_event_num, status});
+						pthread_mutex_unlock(event_status_table_mutex);
+
+						*o_create.event_num = pseudo_event_num;
+					}
+					break;
+
+					case OP_EVENT_DESTROY: {
+						operation_event_destroy o_destroy = orecord.data.o_event_destroy; 
+
+						pthread_mutex_lock(event_status_table_mutex);
+						(*event_status_table).erase(o_destroy.hEvent);
+						pthread_mutex_unlock(event_status_table_mutex);
+					}
 					break;
 
 					case OP_OTHERS:
@@ -486,6 +542,8 @@ void* scheduler(void* scarg) {
 			pthread_mutex_lock(&target_queue->work_queue_mutex);
 			queue_record qrecord = (target_queue->work_queue).front();
 			pthread_mutex_unlock(&target_queue->work_queue_mutex);
+
+			bool pop_next = true;
 
 			switch(qrecord.type) {
 
@@ -654,15 +712,81 @@ void* scheduler(void* scarg) {
 				}
 				break;
 
+				case RECORD_CUEVENTRECORD: {
+					record_cuEventRecord record_eventrecord = qrecord.data.r_cuEventRecord;
+					bool found = false;
+					event_status_t status;
+					
+					pthread_mutex_lock(event_status_table_mutex);
+					auto it = (*event_status_table).find(record_eventrecord.hEvent);
+					if(it != (*event_status_table).end()) {
+						found = true;
+						status = it->second;
+					}
+					pthread_mutex_unlock(event_status_table_mutex);
+
+					if(found) {
+						CUevent inner_event;
+						actual_cuEventCreate(&inner_event, status.Flags);
+						actual_cuEventRecord(inner_event, target_queue->inner_stream);
+
+						pthread_mutex_lock(event_instance_table_mutex);
+						pthread_mutex_lock(&(record_eventrecord.event_instance->mutex));
+						record_eventrecord.event_instance->inner_event = inner_event;
+						record_eventrecord.event_instance->done = true;
+
+						// delete the event_instance if the condition is met.
+						auto it = (*event_instance_table).find(record_eventrecord.hEvent);
+						if(record_eventrecord.event_instance->count == 0 && it->second != record_eventrecord.event_instance) {
+							// TODO: destroy the inner event.
+							pthread_mutex_unlock(&(record_eventrecord.event_instance->mutex));
+							free(record_eventrecord.event_instance);
+
+						} else {
+							pthread_mutex_unlock(&(record_eventrecord.event_instance->mutex));
+						}
+						pthread_mutex_unlock(event_instance_table_mutex);
+					}
+
+					
+					
+				}
+				break;
+
+				case RECORD_CUSTREAMWAITEVENT: {
+					record_cuStreamWaitEvent record_waitrecord = qrecord.data.r_cuStreamWaitEvent;
+					pthread_mutex_lock(event_instance_table_mutex);
+					pthread_mutex_lock(&record_waitrecord.event_instance->mutex);
+					if(record_waitrecord.event_instance->done) {
+						actual_cuStreamWaitEvent(target_queue->inner_stream, record_waitrecord.event_instance->inner_event, record_waitrecord.Flags);
+						record_waitrecord.event_instance->count -= 1;
+
+						auto it = (*event_instance_table).find(record_waitrecord.hEvent);
+						if(record_waitrecord.event_instance->count == 0 && it->second != record_waitrecord.event_instance) {
+							// TODO: destroy the inner event.
+							pthread_mutex_unlock(&record_waitrecord.event_instance->mutex);
+							free(record_waitrecord.event_instance);
+						} else {
+							pthread_mutex_unlock(&record_waitrecord.event_instance->mutex);
+						}
+					} else {
+						pop_next = false;
+						pthread_mutex_unlock(&record_waitrecord.event_instance->mutex);
+					}
+					pthread_mutex_unlock(event_instance_table_mutex);
+				}
+				break;
+
 				default:
 				fprintf(stderr, "Error: unknown record type\n");
                     std::exit(EXIT_FAILURE);
 			}
 
-			pthread_mutex_lock(&target_queue->work_queue_mutex);
-			(target_queue->work_queue).pop();
-			pthread_mutex_unlock(&target_queue->work_queue_mutex);
-
+			if(pop_next) {
+				pthread_mutex_lock(&target_queue->work_queue_mutex);
+				(target_queue->work_queue).pop();
+				pthread_mutex_unlock(&target_queue->work_queue_mutex);
+			}
 		}
 		turn = (turn + 1) % THREAD_NUM;
 	}

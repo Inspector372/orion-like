@@ -39,10 +39,11 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <queue>
+#include <list>
+#include <map>
 #include <pthread.h>
 #include <assert.h>
 #include <string.h>
-#include <list>
 
 #include "hooking.h"
 
@@ -83,6 +84,21 @@ extern "C" __attribute__((visibility("default"))) void* get_launch_queue_ptr() {
     return (void*)(&launch_queue);
 }
 pthread_mutex_t** launch_queue_mutex;
+
+/*
+	Pointers for event management tables and its mutexes.
+    real instance is defined at threading.cpp.
+*/
+map<CUevent, event_status_t>* event_status_table;
+extern "C" __attribute__((visibility("default"))) void* get_event_status_table_ptr() {
+    return (void*)(&event_status_table);
+}
+map<CUevent, event_instance_t*>* event_instance_table;
+extern "C" __attribute__((visibility("default"))) void* get_event_instance_table_ptr() {
+    return (void*)(&event_instance_table);
+}
+pthread_mutex_t* event_status_table_mutex;
+pthread_mutex_t* event_instance_table_mutex;
 
 
 /*
@@ -858,7 +874,9 @@ CUresult cuStreamSetAttribute ( CUstream hStream, CUstreamAttrID attr, const CUs
             2. event_instance.inner_event = inner_event. 
             3. call real_cuEventRecord(inner_event, entry.inner_stream)
             4. event_instance.done = true
-            5. if event_instance.done == true && event_instance.count == 0 && event_instance_table[hEvent] != event_instance, destroy it.
+            5. if event_instance_table[hEvent] != event_instance
+                  && event_instance.done == true
+                  && event_instance.count == 0, destroy it.
         }
 
     cuEventSynchronize(hEvent):
@@ -929,27 +947,7 @@ CUresult cuStreamCreate(CUstream* phStream, unsigned int Flags) {
 
 CUresult cuStreamCreateWithPriority(CUstream* phStream, unsigned int flags, int priority) {
     // we completely ignore priority for now, and it just has same structure with cuStreamCreate.
-
-    static CUresult (CUDAAPI *real_cuStreamCreate)(CUstream*, unsigned int) =
-        (CUresult (CUDAAPI *)(CUstream*, unsigned int))memory_driver_symbol("cuStreamCreate");
-    if (real_cuStreamCreate == NULL) return CUDA_ERROR_NOT_INITIALIZED;
-    int idx = memory_client_idx();
-    if (idx < 0) return real_cuStreamCreate(phStream, flags);
-
-    CUstream stream_num;
-    operation_stream_create o_create = {idx, flags, &stream_num};
-    operation_data o_data;
-    o_data.o_stream_create = o_create;
-    operation op = {OP_STREAM_CREATE, o_data};
-
-    pthread_mutex_lock(&operation_queue[idx]->work_queue_mutex);
-    operation_queue[idx]->work_queue.push(op);
-    pthread_mutex_unlock(&operation_queue[idx]->work_queue_mutex);
-
-    block_on_operation(operation_queue[idx]);
-    *phStream = stream_num;
-
-    return CUDA_SUCCESS;
+    return cuStreamCreate(phStream, flags);
 }
 
 CUresult cuStreamDestroy(CUstream hStream) {
@@ -974,16 +972,116 @@ CUresult cuStreamDestroy(CUstream hStream) {
 }
 
 CUresult cuStreamQuery(CUstream hStream) {
-    
+    static CUresult (CUDAAPI *real_cuStreamQuery)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamQuery");
+    if (real_cuStreamQuery == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuStreamQuery(hStream);
+
+    CUresult result = CUDA_ERROR_INVALID_HANDLE;
+
+    pthread_mutex_lock(launch_queue_mutex[idx]);
+	for(launch_queue_t* elem : *launch_queue[idx]) {
+		pthread_mutex_lock(&elem->work_queue_mutex);
+		if(elem->pseudo_stream_num == hStream) {
+            if(elem->work_queue.empty()) {
+                result = real_cuStreamQuery(elem->inner_stream);
+            } else {
+                result = CUDA_ERROR_NOT_READY;
+            }
+			pthread_mutex_unlock(&elem->work_queue_mutex);
+			break;
+		}
+		pthread_mutex_unlock(&elem->work_queue_mutex);
+	}
+
+	pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+    return result;
 }
 
 CUresult cuStreamSynchronize(CUstream hStream) {
+    static CUresult (CUDAAPI *real_cuStreamSynchronize)(CUstream) =
+        (CUresult (CUDAAPI *)(CUstream))memory_driver_symbol("cuStreamSynchronize");
+    if (real_cuStreamSynchronize == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuStreamSynchronize(hStream);
 
+    CUresult result = CUDA_ERROR_INVALID_HANDLE;
+
+    SEARCH_AGAIN:
+
+    pthread_mutex_lock(launch_queue_mutex[idx]);
+	for(launch_queue_t* elem : *launch_queue[idx]) {
+		pthread_mutex_lock(&elem->work_queue_mutex);
+		if(elem->pseudo_stream_num == hStream) {
+            if(elem->work_queue.empty()) {
+                result = real_cuStreamSynchronize(elem->inner_stream);
+            } else {
+                pthread_mutex_unlock(&elem->work_queue_mutex);
+                pthread_mutex_unlock(launch_queue_mutex[idx]);
+                goto SEARCH_AGAIN;
+            }
+			pthread_mutex_unlock(&elem->work_queue_mutex);
+			break;
+		}
+		pthread_mutex_unlock(&elem->work_queue_mutex);
+    }
+	pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+    return result;
 }
 
 CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
+    static CUresult (CUDAAPI *real_cuStreamWaitEvent)(CUstream, CUevent, unsigned int) =
+        (CUresult (CUDAAPI *)(CUstream, CUevent, unsigned int))memory_driver_symbol("cuStreamWaitEvent");
+    if (real_cuStreamWaitEvent == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuStreamWaitEvent(hStream, hEvent, Flags);
 
+    CUresult result = CUDA_ERROR_INVALID_HANDLE;
 
+    pthread_mutex_lock(event_instance_table_mutex);
+    auto it = (*event_instance_table).find(hEvent);
+    if(it == (*event_instance_table).end()) {
+        pthread_mutex_unlock(event_instance_table_mutex);
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    event_instance_t* instance = it->second;
+
+    pthread_mutex_lock(&instance->mutex);
+    instance->count += 1;
+    pthread_mutex_unlock(&instance->mutex);
+
+    pthread_mutex_unlock(event_instance_table_mutex);
+
+    pthread_mutex_lock(launch_queue_mutex[idx]);
+	for(launch_queue_t* elem : *launch_queue[idx]) {
+		pthread_mutex_lock(&elem->work_queue_mutex);
+		if(elem->pseudo_stream_num == hStream) {
+            
+            record_cuStreamWaitEvent event_record = {hEvent, Flags, instance};
+            record_data data;
+            data.r_cuStreamWaitEvent = event_record;
+            queue_record record = {RECORD_CUSTREAMWAITEVENT, data};
+
+            elem->work_queue.push(record);
+            
+			pthread_mutex_unlock(&elem->work_queue_mutex);
+            result = CUDA_SUCCESS;
+			break;
+		}
+		pthread_mutex_unlock(&elem->work_queue_mutex);
+	}
+	pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+    if(result != CUDA_SUCCESS) {
+        pthread_mutex_lock(&instance->mutex);
+        instance->count -= 1;
+        pthread_mutex_unlock(&instance->mutex);
+    }
+
+    return result;
 }
 
 /*
@@ -1001,30 +1099,190 @@ CUresult cuEventElapsedTime_v2 ( float* pMilliseconds, CUevent hStart, CUevent h
     Essential Event APIs that need to be implemented.
 */ 
 
-CUresult cuEventCreate(CUevent* phEvent, unsigned int  Flags) {
+CUresult cuEventCreate(CUevent* phEvent, unsigned int Flags) {
+    static CUresult (CUDAAPI *real_cuEventCreate)(CUevent*, unsigned int) =
+        (CUresult (CUDAAPI *)(CUevent*, unsigned int))memory_driver_symbol("cuEventCreate");
+    if (real_cuEventCreate == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuEventCreate(phEvent, Flags);
 
+    CUevent event_num;
+    operation_event_create o_create = {Flags, &event_num};
+    operation_data o_data;
+    o_data.o_event_create = o_create;
+    operation op = {OP_EVENT_CREATE, o_data};
+
+    pthread_mutex_lock(&operation_queue[idx]->work_queue_mutex);
+    operation_queue[idx]->work_queue.push(op);
+    pthread_mutex_unlock(&operation_queue[idx]->work_queue_mutex);
+
+    block_on_operation(operation_queue[idx]);
+    *phEvent = event_num;
+
+    return CUDA_SUCCESS;
 }
 
 CUresult cuEventDestroy(CUevent hEvent) {
+    static CUresult (CUDAAPI *real_cuEventDestroy)(CUevent) =
+        (CUresult (CUDAAPI *)(CUevent))memory_driver_symbol("cuEventDestroy");
+    if (real_cuEventDestroy == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuEventDestroy(hEvent);
 
+    operation_event_destroy o_destroy = {hEvent};
+    operation_data o_data;
+    o_data.o_event_destroy = o_destroy;
+    operation op = {OP_EVENT_DESTROY, o_data};
+
+    pthread_mutex_lock(&operation_queue[idx]->work_queue_mutex);
+    operation_queue[idx]->work_queue.push(op);
+    pthread_mutex_unlock(&operation_queue[idx]->work_queue_mutex);
+
+    block_on_operation(operation_queue[idx]);
+
+    return CUDA_SUCCESS;
 }
 
 CUresult cuEventQuery(CUevent hEvent) {
+    static CUresult (CUDAAPI *real_cuEventQuery)(CUevent) =
+        (CUresult (CUDAAPI *)(CUevent))memory_driver_symbol("cuEventQuery");
+    if (real_cuEventQuery == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuEventQuery(hEvent);
+
+    CUresult result = CUDA_ERROR_INVALID_HANDLE;
+
+    pthread_mutex_lock(event_instance_table_mutex);
+    auto it = (*event_instance_table).find(hEvent);
+    if(it != (*event_instance_table).end()) {
+        event_instance_t* instance = it->second;
+        pthread_mutex_lock(&instance->mutex);
+        if(instance->done) {
+            result = real_cuEventQuery(instance->inner_event);
+        } else {
+            result = CUDA_ERROR_NOT_READY;
+        }
+        pthread_mutex_unlock(&instance->mutex);
+    }
+    pthread_mutex_unlock(event_instance_table_mutex);
+
+    return result;
 
 }
 
 CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+    static CUresult (CUDAAPI *real_cuEventRecord)(CUevent, CUstream) =
+        (CUresult (CUDAAPI *)(CUevent, CUstream))memory_driver_symbol("cuEventRecord");
+    if (real_cuEventRecord == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuEventRecord(hEvent, hStream);
 
+    CUresult result = CUDA_ERROR_INVALID_HANDLE;
+    // TODO: reject if hEvent is not in event_status_table!!!!!
+    event_instance_t* new_instance = NULL;
+
+    pthread_mutex_lock(launch_queue_mutex[idx]);
+	for(launch_queue_t* elem : *launch_queue[idx]) {
+		pthread_mutex_lock(&elem->work_queue_mutex);
+		if(elem->pseudo_stream_num == hStream) {
+            new_instance = (event_instance_t*)malloc(sizeof(event_instance_t));
+            new_instance->count = 0;
+            new_instance->done = false;
+            pthread_mutex_init(&new_instance->mutex, NULL);
+
+            record_cuEventRecord event_record = {hEvent, new_instance};
+            record_data data;
+            data.r_cuEventRecord = event_record;
+            queue_record record = {RECORD_CUEVENTRECORD, data};
+
+            elem->work_queue.push(record);
+            
+			pthread_mutex_unlock(&elem->work_queue_mutex);
+            result = CUDA_SUCCESS;
+			break;
+		}
+		pthread_mutex_unlock(&elem->work_queue_mutex);
+	}
+	pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+    
+    if(new_instance != NULL) {
+        event_instance_t* prev_instance = NULL;
+
+        pthread_mutex_lock(event_instance_table_mutex);
+        auto it = (*event_instance_table).find(hEvent);
+        if(it != (*event_instance_table).end()) {
+            prev_instance = it->second;
+        }
+        if(prev_instance != NULL) {
+            pthread_mutex_lock(&prev_instance->mutex);
+            if(prev_instance->done && prev_instance->count == 0) {
+                pthread_mutex_unlock(&prev_instance->mutex);
+                // TODO: I assume this is safe, but can there be a race?
+                // Let's skip this for now.
+                // TODO: cuEventDestroy() need to be called.
+                free(prev_instance);
+            } else {
+                pthread_mutex_unlock(&prev_instance->mutex);
+            }
+        }
+        (*event_instance_table).insert_or_assign(hEvent, new_instance);
+        pthread_mutex_unlock(event_instance_table_mutex);
+    }
+
+    return result;
 }
 
-CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int  flags) {
-
-
+CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {
+// flags is only used for cuGraph extension, so we can ignore it for now.
+// the implementation is same as cuEventRecord.
+    return cuEventRecord(hEvent, hStream);
 }
 
 CUresult cuEventSynchronize(CUevent hEvent) {
+    static CUresult (CUDAAPI *real_cuEventSynchronize)(CUevent) =
+        (CUresult (CUDAAPI *)(CUevent))memory_driver_symbol("cuEventSynchronize");
+    if (real_cuEventSynchronize == NULL) return CUDA_ERROR_NOT_INITIALIZED;
+    int idx = memory_client_idx();
+    if (idx < 0) return real_cuEventSynchronize(hEvent);
 
+    pthread_mutex_lock(event_instance_table_mutex);
+    auto it = (*event_instance_table).find(hEvent);
+    if(it == (*event_instance_table).end()) {
+        pthread_mutex_unlock(event_instance_table_mutex);
+        return CUDA_ERROR_INVALID_HANDLE;
+    }
+    event_instance_t* instance = it->second;
+    pthread_mutex_lock(&instance->mutex);
+    if(!instance->done) instance->count += 1;
+    pthread_mutex_unlock(&instance->mutex);
+    pthread_mutex_unlock(event_instance_table_mutex);
 
+    for(;;) {
+        pthread_mutex_lock(&instance->mutex);
+        if(instance->done) {
+            instance->count -= 1;
+            pthread_mutex_unlock(&instance->mutex);
+            break;
+        }
+        pthread_mutex_unlock(&instance->mutex);
+    }
+
+    real_cuEventSynchronize(instance->inner_event);
+    
+    pthread_mutex_lock(event_instance_table_mutex);
+    pthread_mutex_lock(&instance->mutex);
+    auto it_ = (*event_instance_table).find(hEvent); 
+    if(instance->count == 0 && it_->second != instance) {
+        // TODO: destroy the inner event.
+        pthread_mutex_unlock(&instance->mutex);
+		free(instance);
+    } else {
+        pthread_mutex_unlock(&instance->mutex);
+    }
+    pthread_mutex_unlock(event_instance_table_mutex);
+
+    return CUDA_SUCCESS;
 }
 
 /*
