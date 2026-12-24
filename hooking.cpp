@@ -171,6 +171,10 @@ void block_on_operation(operation_queue_t* queue) {
     }
 }
 
+bool is_default_stream(cudaStream_t stream) {
+    return stream == (cudaStream_t)nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread;
+}
+
 
 /*
 	** intercept part **
@@ -373,7 +377,7 @@ cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void
 	cudaLaunchKernel_launched[idx] = false;
 	// fprintf(stderr, "[cudaHook] block-start from %d!\n", idx);
 
-    block_on_queue(default_queue[idx]);
+    if(stream == 0) block_on_queue(default_queue[idx]);
 	// fprintf(stderr, "[cudaHook] block-end from %d!\n", idx);
 	
 	return err;
@@ -391,6 +395,29 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDi
 
 	fprintf(stderr, "[cuHook] caught call from %d!\n", idx);
 
+    launch_queue_t* target_queue = NULL;
+    CUresult result = CUDA_ERROR_INVALID_HANDLE;
+    // Handle if hStream != 0.
+    if(!is_default_stream(hStream)) {
+        pthread_mutex_lock(launch_queue_mutex[idx]);
+        for(launch_queue_t* elem : *launch_queue[idx]) {
+		    pthread_mutex_lock(&elem->work_queue_mutex);
+		    if(elem->pseudo_stream_num == hStream) {
+                target_queue = elem;
+		    	pthread_mutex_unlock(&elem->work_queue_mutex);
+		    	break;
+		    }
+		    pthread_mutex_unlock(&elem->work_queue_mutex);
+        }
+        pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+        if(target_queue == NULL) {
+            return CUDA_ERROR_INVALID_HANDLE;
+        }
+	}
+	
+    result = CUDA_SUCCESS;
+
 	// inspect kernel size and setup atomization info.
 
 	// Change: now we atomize it in block boundary always.
@@ -402,38 +429,39 @@ CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDi
 	int atom_num = 8;
 	int atom_size = (total_grid_dim % atom_num == 0) ? (total_grid_dim / atom_num) : (total_grid_dim / atom_num + 1);
 	
-
-	CUresult err = CUDA_SUCCESS;
 	record_cuLaunchKernel new_record;
 	
 	assert(default_queue != NULL);
+    if(is_default_stream(hStream)) {
+        target_queue = default_queue[idx];
+    }
 
 	new_record = {f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams, extra, 0, atom_size};
 	union record_data new_record_data;
 	new_record_data.r_cuLaunchKernel = new_record;
 	queue_record new_qrecord = {RECORD_CULAUNCHKERNEL, new_record_data};
 
-	pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
+	pthread_mutex_lock(&target_queue->work_queue_mutex);
 	// Atomization.
 	for(int i=0; i<atom_num; i++) {
         if(NO_WRAPPER == 1) {
-            default_queue[idx]->work_queue.push(new_qrecord);
+            target_queue->work_queue.push(new_qrecord);
             break;
         }
-		default_queue[idx]->work_queue.push(new_qrecord);
+		target_queue->work_queue.push(new_qrecord);
 		new_qrecord.data.r_cuLaunchKernel.lidx += atom_size;
 		new_qrecord.data.r_cuLaunchKernel.hidx += atom_size;
 	}
 
-	pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+	pthread_mutex_unlock(&target_queue->work_queue_mutex);
 	
-	if(!cudaLaunchKernel_launched[idx]) {
+	if(!cudaLaunchKernel_launched[idx] && is_default_stream(hStream)) {
 		fprintf(stderr, "[cuHook] block-start from %d!\n", idx);
 		block_on_queue(default_queue[idx]);
 		fprintf(stderr, "[cuHook] block-end from %d!\n", idx);
 	}
 
-    return err;
+    return result;
 
 }
 
@@ -445,6 +473,30 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** ker
     if (idx < 0 || no_hook) return real_cuLaunchKernelEx(config, f, kernelParams, extra);
 
 	fprintf(stderr, "[cuExHook] caught call from %d!\n", idx);
+
+    launch_queue_t* target_queue = NULL;
+    CUresult result = CUDA_ERROR_INVALID_HANDLE;
+    // Handle if hStream != 0.
+    if(!is_default_stream(config->hStream)) {
+        pthread_mutex_lock(launch_queue_mutex[idx]);
+        for(launch_queue_t* elem : *launch_queue[idx]) {
+		    pthread_mutex_lock(&elem->work_queue_mutex);
+		    if(elem->pseudo_stream_num == config->hStream) {
+                target_queue = elem;
+		    	pthread_mutex_unlock(&elem->work_queue_mutex);
+		    	break;
+		    }
+		    pthread_mutex_unlock(&elem->work_queue_mutex);
+        }
+        pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+        if(target_queue == NULL) {
+            return CUDA_ERROR_INVALID_HANDLE;
+        }
+	}
+	
+    result = CUDA_SUCCESS;
+
 
 	int total_grid_dim = config->gridDimX * config->gridDimY * config->gridDimZ;
 
@@ -465,10 +517,12 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** ker
         config->attrs,
         config->numAttrs,
     };
-	CUresult err = CUDA_SUCCESS;
 	record_cuLaunchKernelEx new_record;
 	
 	assert(default_queue != NULL);
+    if(is_default_stream(config->hStream)) {
+        target_queue = default_queue[idx];
+    }
 
 	new_record = {new_config, f, kernelParams, extra, 0, atom_size};
 	union record_data new_record_data;
@@ -476,28 +530,28 @@ CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** ker
 	queue_record new_qrecord = {RECORD_CULAUNCHKERNELEX, new_record_data};
 
 
-	pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
+	pthread_mutex_lock(&target_queue->work_queue_mutex);
 	// Atomization.
 	for(int i=0; i<atom_num; i++) {
         if(NO_WRAPPER == 1) {
-            default_queue[idx]->work_queue.push(new_qrecord);
+            target_queue->work_queue.push(new_qrecord);
             break;
         }
-		default_queue[idx]->work_queue.push(new_qrecord);
+		target_queue->work_queue.push(new_qrecord);
 		new_qrecord.data.r_cuLaunchKernelEx.lidx += atom_size;
 		new_qrecord.data.r_cuLaunchKernelEx.hidx += atom_size;
 	}
 	
 
-	pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+	pthread_mutex_unlock(&target_queue->work_queue_mutex);
 	
-	if(!cudaLaunchKernel_launched[idx]) {
+	if(!cudaLaunchKernel_launched[idx] && is_default_stream(config->hStream)) {
 		fprintf(stderr, "[cuExHook] block-start from %d!\n", idx);
 		block_on_queue(default_queue[idx]);
 		fprintf(stderr, "[cuExHook] block-end from %d!\n", idx);
 	}
 
-    return err;
+    return result;
 	
 }
 
@@ -595,17 +649,39 @@ cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t 
     }
 	fprintf(stderr, "[cudaMemsetAsyncHook] hooked from %d!\n", idx);
 
+    launch_queue_t* target_queue = NULL;
+    if(!is_default_stream(stream)) {
+        pthread_mutex_lock(launch_queue_mutex[idx]);
+        for(launch_queue_t* elem : *launch_queue[idx]) {
+		    pthread_mutex_lock(&elem->work_queue_mutex);
+		    if(elem->pseudo_stream_num == stream) {
+                target_queue = elem;
+		    	pthread_mutex_unlock(&elem->work_queue_mutex);
+		    	break;
+		    }
+		    pthread_mutex_unlock(&elem->work_queue_mutex);
+        }
+        pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+        if(target_queue == NULL) {
+            return cudaErrorInvalidResourceHandle;
+        }
+	}
+
 	assert(default_queue != NULL);
+    if(is_default_stream(stream)) {
+        target_queue = default_queue[idx];
+    }
 
-	record_cudaMemsetAsync new_record;
-	new_record = {devPtr, value, count, stream};
+	record_cudaMemset new_record;
+	new_record = {devPtr, value, count};
 	union record_data new_record_data;
-	new_record_data.r_cudaMemsetAsync = new_record;
-	queue_record new_qrecord = {RECORD_CUDAMEMSETASYNC, new_record_data};
+	new_record_data.r_cudaMemset = new_record;
+	queue_record new_qrecord = {RECORD_CUDAMEMSET, new_record_data};
 
-	pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
-    default_queue[idx]->work_queue.push(new_qrecord);
-    pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+	pthread_mutex_lock(&target_queue->work_queue_mutex);
+    target_queue->work_queue.push(new_qrecord);
+    pthread_mutex_unlock(&target_queue->work_queue_mutex);
 	
 	// Async is not blocking 'at user level', so no block here.
 	// but it's certainly blocking 'at OS level'.
@@ -651,19 +727,40 @@ cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpy
     }
 	fprintf(stderr, "[cudaMemcpyAsyncHook] hooked from %d!\n", idx);
 
+    launch_queue_t* target_queue = NULL;
+    // Handle if hStream != 0.
+    if(!is_default_stream(stream)) {
+        pthread_mutex_lock(launch_queue_mutex[idx]);
+        for(launch_queue_t* elem : *launch_queue[idx]) {
+		    pthread_mutex_lock(&elem->work_queue_mutex);
+		    if(elem->pseudo_stream_num == stream) {
+                target_queue = elem;
+		    	pthread_mutex_unlock(&elem->work_queue_mutex);
+		    	break;
+		    }
+		    pthread_mutex_unlock(&elem->work_queue_mutex);
+        }
+        pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+        if(target_queue == NULL) {
+            return cudaErrorInvalidResourceHandle;
+        }
+	}
+
 	assert(default_queue != NULL);
+    if(is_default_stream(stream)) {
+        target_queue = default_queue[idx];
+    }
 
-	record_cudaMemcpyAsync new_record;
-	new_record = {dst, src, count, kind, stream};
+	record_cudaMemcpy new_record;
+	new_record = {dst, src, count, kind};
 	union record_data new_record_data;
-	new_record_data.r_cudaMemcpyAsync = new_record;
-	queue_record new_qrecord = {RECORD_CUDAMEMCPYASYNC, new_record_data};
+	new_record_data.r_cudaMemcpy = new_record;
+	queue_record new_qrecord = {RECORD_CUDAMEMCPY, new_record_data};
 
-	pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
-    default_queue[idx]->work_queue.push(new_qrecord);
-    pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
-
-    block_on_queue(default_queue[idx]);
+	pthread_mutex_lock(&target_queue->work_queue_mutex);
+    target_queue->work_queue.push(new_qrecord);
+    pthread_mutex_unlock(&target_queue->work_queue_mutex);
 
 	return cudaSuccess;
 
@@ -702,15 +799,38 @@ cudaError_t CUDARTAPI cudaMallocAsync(void** devPtr, size_t size, cudaStream_t s
         return real_cudaMallocAsync(devPtr, size, stream);
     }
 
+    launch_queue_t* target_queue = NULL;
+    if(!is_default_stream(stream)) {
+        pthread_mutex_lock(launch_queue_mutex[idx]);
+        for(launch_queue_t* elem : *launch_queue[idx]) {
+		    pthread_mutex_lock(&elem->work_queue_mutex);
+		    if(elem->pseudo_stream_num == stream) {
+                target_queue = elem;
+		    	pthread_mutex_unlock(&elem->work_queue_mutex);
+		    	break;
+		    }
+		    pthread_mutex_unlock(&elem->work_queue_mutex);
+        }
+        pthread_mutex_unlock(launch_queue_mutex[idx]);
+
+        if(target_queue == NULL) {
+            return cudaErrorInvalidResourceHandle;
+        }
+	}
+
+	assert(default_queue != NULL);
+    if(is_default_stream(stream)) {
+        target_queue = default_queue[idx];
+    }
+
     union record_data data;
-    data.r_cudaMallocAsync = {devPtr, size, stream};
-    queue_record record = {RECORD_CUDAMALLOCASYNC, data};
+    data.r_cudaMalloc = {devPtr, size};
+    queue_record record = {RECORD_CUDAMALLOC, data};
 
-    pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
-    default_queue[idx]->work_queue.push(record);
-    pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+    pthread_mutex_lock(&target_queue->work_queue_mutex);
+    target_queue->work_queue.push(record);
+    pthread_mutex_unlock(&target_queue->work_queue_mutex);
 
-    block_on_queue(default_queue[idx]);
     return cudaSuccess;
 }
 
@@ -1221,6 +1341,7 @@ CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
                 // TODO: I assume this is safe, but can there be a race?
                 // Let's skip this for now.
                 // TODO: cuEventDestroy() need to be called.
+                
                 free(prev_instance);
             } else {
                 pthread_mutex_unlock(&prev_instance->mutex);
@@ -1325,6 +1446,17 @@ static const HookEntry driver_hooks[] = {
     {"cuLaunchCooperativeKernel", "cuLaunchCooperativeKernel", (void*)cuLaunchCooperativeKernel, ProcV1},
     {"cuGetProcAddress", "cuGetProcAddress", (void*)my_cuGetProcAddress, ProcV2 | Dlsym},
     {"cuGetProcAddress", "cuGetProcAddress_v2", (void*)my_cuGetProcAddress_v2, ProcV2 | Dlsym},
+
+    {"cuStreamCreate", "cuStreamCreate", (void*)cuStreamCreate, all_paths},
+    {"cuStreamDestroy", "cuStreamDestroy", (void*)cuStreamDestroy, all_paths},
+    {"cuStreamQuery", "cuStreamQuery", (void*)cuStreamQuery, all_paths},
+    {"cuStreamSynchronize", "cuStreamSynchronize", (void*)cuStreamSynchronize, all_paths},
+    {"cuEventCreate", "cuEventCreate", (void*)cuEventCreate, all_paths},
+    {"cuEventDestroy", "cuEventDestroy", (void*)cuEventDestroy, all_paths},
+    {"cuEventRecord", "cuEventRecord", (void*)cuEventRecord, all_paths},
+    {"cuEventSynchronize", "cuEventSynchronize", (void*)cuEventSynchronize, all_paths},
+    {"cuEventQuery", "cuEventQuery", (void*)cuEventQuery, all_paths},
+    {"cuStreamWaitEvent", "cuStreamWaitEvent", (void*)cuStreamWaitEvent, all_paths},
 };
 
 static void* select_driver_hook(LookupPath path, const char* symbol, void* resolved) {

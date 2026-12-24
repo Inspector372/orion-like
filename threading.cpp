@@ -45,7 +45,8 @@ std::atomic<int> clients_done{0};
 cudaError_t (*actual_cudaDeviceSynchronize)(void) = nullptr;
 cudaError_t (*actual_cudaMemset)(void*, int, size_t) = nullptr;
 cudaError_t (*actual_cudaMemsetAsync)(void*, int, size_t, cudaStream_t) = nullptr;
-cudaError_t (CUDARTAPI *actual_cudaMalloc)(void**, size_t) = nullptr;
+cudaError_t (*actual_cudaMalloc)(void**, size_t) = nullptr;
+cudaError_t (*actual_cudaMallocAsync)(void**, size_t, cudaStream_t) = nullptr;
 cudaError_t (*actual_cudaMemcpy)(void*, const void*, size_t, cudaMemcpyKind) = nullptr;
 cudaError_t (*actual_cudaMemcpyAsync)(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t) = nullptr;
 
@@ -59,7 +60,6 @@ CUresult (*actual_cuMemHostAlloc)(void**, size_t, unsigned int);
 CUresult (*actual_cuMemFree)(CUdeviceptr);
 CUresult (*actual_cuMemFreeHost)(void*);
 
-// TODO: add those to variables_setup().
 CUresult (*actual_cuStreamCreate)(CUstream*, unsigned int);
 CUresult (*actual_cuStreamCreateWithPriority)(CUstream*, unsigned int, int);
 CUresult (*actual_cuStreamDestroy)(CUstream);
@@ -201,6 +201,9 @@ void register_functions() {
     *(void**)(&actual_cudaMalloc) = dlsym(RTLD_NEXT, "cudaMalloc");
     assert(actual_cudaMalloc);
 
+	*(void**)(&actual_cudaMallocAsync) = dlsym(RTLD_NEXT, "cudaMallocAsync");
+    assert(actual_cudaMallocAsync);
+
 	*(void**)(&actual_cudaMemcpy) = dlsym(RTLD_NEXT, "cudaMemcpy");
     assert(actual_cudaMemcpy != nullptr);
 
@@ -221,6 +224,24 @@ void register_functions() {
 
 	*(void **)(&actual_cuMemFreeHost) = actual_dlsym(handle, "cuMemFreeHost");
 	assert(actual_cuMemFreeHost != NULL);
+
+	*(void **)(&actual_cuStreamCreate) = actual_dlsym(handle, "cuStreamCreate");
+	assert(actual_cuStreamCreate != NULL);
+
+	*(void **)(&actual_cuStreamCreateWithPriority) = actual_dlsym(handle, "cuStreamCreateWithPriority");
+	assert(actual_cuStreamCreateWithPriority != NULL);
+
+	*(void **)(&actual_cuStreamDestroy) = actual_dlsym(handle, "cuStreamDestroy");
+	assert(actual_cuStreamDestroy != NULL);
+
+	*(void **)(&actual_cuEventCreate) = actual_dlsym(handle, "cuEventCreate");
+	assert(actual_cuEventCreate != NULL);
+
+	*(void **)(&actual_cuEventRecord) = actual_dlsym(handle, "cuEventRecord");
+	assert(actual_cuEventRecord != NULL);
+
+	*(void **)(&actual_cuStreamWaitEvent) = actual_dlsym(handle, "cuStreamWaitEvent");
+	assert(actual_cuStreamWaitEvent != NULL);
     
     // assign hash_insert_callback of libsmctrl.
 	assign_hash_insert((void*)hash_insert);
@@ -407,7 +428,6 @@ void* scheduler(void* scarg) {
 					actual_cuStreamDestroy((*it)->inner_stream);
 					delete *it;
 					it = (*launch_queue[i]).erase(it);
-					// TODO: eliminate elem from launch_queue.
 				} else {
 					it++;
 				}
@@ -515,6 +535,7 @@ void* scheduler(void* scarg) {
 		// checks default queue & launch queue of 'turn'.
 		// pop one from one queue, then launch it.
 		launch_queue_t* target_queue = NULL;
+		bool is_default = false;
 
 		pthread_mutex_lock(&default_queue[turn]->work_queue_mutex);
 		if(!(default_queue[turn]->work_queue.empty())) {
@@ -549,20 +570,15 @@ void* scheduler(void* scarg) {
 
                 case RECORD_CUDAMALLOC: {
                     record_cudaMalloc record = qrecord.data.r_cudaMalloc;
-                    *record.status = actual_cudaMalloc(record.devPtr, record.size);
-                    break;
+                    *record.status = actual_cudaMallocAsync(record.devPtr, record.size, target_queue->inner_stream);
                 }
+				break;
 
-                case RECORD_CUDAMALLOCASYNC: {
-                    record_cudaMallocAsync record = qrecord.data.r_cudaMallocAsync;
-                    cudaError_t status = actual_cudaMalloc(record.devPtr, record.size);
-                    if (status != cudaSuccess) {
-                        fprintf(stderr, "Scheduler cudaMallocAsync allocation failed: %s\n",
-                                cudaGetErrorString(status));
-                        std::exit(EXIT_FAILURE);
-                    }
-                    break;
-                }
+				case RECORD_CUDAMALLOCASYNC: {
+					fprintf(stderr, "Error: cudaAsync APIs are to be resolved with non-Async APIs!\n");
+					std::exit(-1);
+				}
+				break;
 
                 case RECORD_CUMEMALLOC: {
                     record_cuMemAlloc record = qrecord.data.r_cuMemAlloc;
@@ -673,7 +689,7 @@ void* scheduler(void* scarg) {
 				case RECORD_CUDAMEMSET: {
 					record_cudaMemset record_event = qrecord.data.r_cudaMemset;
 
-					if (actual_cudaMemset(record_event.devPtr, record_event.value, record_event.count) != cudaSuccess) {
+					if (actual_cudaMemsetAsync(record_event.devPtr, record_event.value, record_event.count, target_queue->inner_stream) != cudaSuccess) {
                         fprintf(stderr, "Scheduler memset record failed\n");
                         std::exit(EXIT_FAILURE);
                     }
@@ -681,20 +697,15 @@ void* scheduler(void* scarg) {
 				break;
 
 				case RECORD_CUDAMEMSETASYNC: {
-					// We use synchronous version... for now.
-					record_cudaMemsetAsync record_event = qrecord.data.r_cudaMemsetAsync;
-
-					if (actual_cudaMemset(record_event.devPtr, record_event.value, record_event.count) != cudaSuccess) {
-                        fprintf(stderr, "Scheduler memsetAsync record failed\n");
-                        std::exit(EXIT_FAILURE);
-                    }
+					fprintf(stderr, "Error: cudaAsync APIs are to be resolved with non-Async APIs!\n");
+					std::exit(-1);
 				}
 				break;
 
 				case RECORD_CUDAMEMCPY: {
 					record_cudaMemcpy record_event = qrecord.data.r_cudaMemcpy;
 
-					if (actual_cudaMemcpy(record_event.dst, record_event.src, record_event.count, record_event.kind) != cudaSuccess) {
+					if (actual_cudaMemcpyAsync(record_event.dst, record_event.src, record_event.count, record_event.kind, target_queue->inner_stream) != cudaSuccess) {
                         fprintf(stderr, "Scheduler memcpy record failed\n");
                         std::exit(EXIT_FAILURE);
                     }
@@ -702,13 +713,8 @@ void* scheduler(void* scarg) {
 				break;
 
 				case RECORD_CUDAMEMCPYASYNC: {
-					// We use synchronous version... for now.
-					record_cudaMemcpyAsync record_event = qrecord.data.r_cudaMemcpyAsync;
-
-					if (actual_cudaMemcpy(record_event.dst, record_event.src, record_event.count, record_event.kind) != cudaSuccess) {
-                        fprintf(stderr, "Scheduler memcpy record failed\n");
-                        std::exit(EXIT_FAILURE);
-                    }
+					fprintf(stderr, "Error: cudaAsync APIs are to be resolved with non-Async APIs!\n");
+					std::exit(-1);
 				}
 				break;
 
