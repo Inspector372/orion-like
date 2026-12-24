@@ -1,7 +1,6 @@
 #include "testcase.h"
 
 #include <cuda_runtime.h>
-#include <cstdio>
 #include <stdexcept>
 
 namespace {
@@ -103,11 +102,3 @@ Result event_dependency(const Config& config) {
     return {true, "event_dependency passed"};
 }
 } // namespace testcase
-
-#ifdef ORION_STANDALONE
-int main() {
-    auto result = testcase::event_dependency(testcase::Config{});
-    std::puts(result.message.c_str());
-    return result.passed ? 0 : 1;
-}
-#endif

@@ -1,7 +1,6 @@
 #include "testcase.h"
 
 #include <cuda_runtime.h>
-#include <cstdio>
 #include <stdexcept>
 
 namespace {
@@ -99,11 +98,3 @@ Result stream_work_multiple(const Config& config) {
     return {true, "stream_work_multiple passed"};
 }
 } // namespace testcase
-
-#ifdef ORION_STANDALONE
-int main() {
-    auto result = testcase::stream_work_multiple(testcase::Config{});
-    std::puts(result.message.c_str());
-    return result.passed ? 0 : 1;
-}
-#endif

@@ -36,7 +36,8 @@ LIBTORCH_STANDARD = c++17
 endif
 
 TEST_SOURCES := $(wildcard testcase/*.cu)
-TEST_OBJECTS := $(TEST_SOURCES:.cu=.o) testcase/registry.o $(LIBTORCH_OBJECTS)
+CUDA_TEST_OBJECTS := $(filter-out $(CUDNN_OBJECTS),$(TEST_SOURCES:.cu=.o))
+TEST_OBJECTS := $(CUDA_TEST_OBJECTS) $(CUDNN_OBJECTS) testcase/registry.o $(LIBTORCH_OBJECTS)
 
 all: libsmctrl.o libsmctrl.a hooking.so wrapper.o threading
 
@@ -55,7 +56,7 @@ wrapper.o: wrapper.cu wrapper.h
 	nvcc $(ABI_FLAGS) -G -cudart=shared -std=c++11 -arch=sm_70 -c -o wrapper.o wrapper.cu
 
 # Testcases should work for multiple architectures, but that's for later.
-testcase/%.o: testcase/%.cu testcase/testcase.h
+$(CUDA_TEST_OBJECTS): testcase/%.o: testcase/%.cu testcase/testcase.h
 	nvcc $(ABI_FLAGS) -arch=sm_70 -c $< -o $@
 
 testcase/registry.o: testcase/registry.cpp testcase/testcase.h

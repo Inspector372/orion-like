@@ -1,7 +1,6 @@
 #include "testcase.h"
 
 #include <cuda_runtime.h>
-#include <cstdio>
 #include <stdexcept>
 
 namespace {
@@ -77,11 +76,3 @@ Result async_memset_copy(const Config& config) {
     return {true, "async_memset_copy passed"};
 }
 } // namespace testcase
-
-#ifdef ORION_STANDALONE
-int main() {
-    auto result = testcase::async_memset_copy(testcase::Config{});
-    std::puts(result.message.c_str());
-    return result.passed ? 0 : 1;
-}
-#endif

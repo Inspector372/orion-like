@@ -163,6 +163,36 @@ their registered function rather than define `main()`.
 Exceptions are caught by `thread_wrapper()`, and the common device buffer
 releases allocations during exception unwinding.
 
+## Stream, event, and async memory workloads
+
+These workloads build with `vector_add` through the regular CUDA rule.
+They use the CUDA Runtime API and require neither cuDNN nor LibTorch.
+
+```sh
+make hooking.so threading
+./threading --list
+LD_PRELOAD=./hooking.so ./threading stream_work:4097:3
+LD_PRELOAD=./hooking.so ./threading event_multiple_record:4097:2
+LD_PRELOAD=./hooking.so ./threading async_alloc_copy:65536:5
+```
+
+| Workload | What each client checks |
+| --- | --- |
+| `stream_work` | Synchronize one stream after copying the result back to the host. |
+| `stream_work_multiple` | Join four streams using events and synchronize the first created stream once. |
+| `stream_query` | Poll `cudaStreamQuery` until the copy completes. |
+| `event_dependency` | Make a second stream wait for the first stream's result. |
+| `event_dependency_cascade` | Pass a result through 20 streams using a separate event per link. |
+| `event_query` | Poll `cudaEventQuery` on an event recorded after the copy. |
+| `event_multiple_record` | Reuse one event to order 10 streams. |
+| `async_alloc_copy` | Allocate asynchronously and verify host-to-device, device-to-device, and device-to-host copies. |
+| `async_memset_copy` | Verify an offset byte fill and both guard bytes. |
+
+The default size is 4097 elements per stream for `stream_work_multiple`,
+4097 bytes for `async_memset_copy`, and 4097 elements for the other tests.
+Each dependency test repeats the full chain for every iteration.
+All nine accept the standard workload parameters and ignore `work`.
+
 ## Memset stress workload
 
 The ordinary workloads initialize device outputs with host-to-device copies.

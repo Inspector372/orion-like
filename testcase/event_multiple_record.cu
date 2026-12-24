@@ -1,7 +1,6 @@
 #include "testcase.h"
 
 #include <cuda_runtime.h>
-#include <cstdio>
 #include <stdexcept>
 
 namespace {
@@ -104,11 +103,3 @@ Result event_multiple_record(const Config& config) {
     return {true, "event_multiple_record passed"};
 }
 } // namespace testcase
-
-#ifdef ORION_STANDALONE
-int main() {
-    auto result = testcase::event_multiple_record(testcase::Config{});
-    std::puts(result.message.c_str());
-    return result.passed ? 0 : 1;
-}
-#endif
