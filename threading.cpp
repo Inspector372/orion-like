@@ -429,9 +429,9 @@ void* scheduler(void* scarg) {
 					delete *it;
 					it = (*launch_queue[i]).erase(it);
 				} else {
+					pthread_mutex_unlock(&((*it)->work_queue_mutex));
 					it++;
 				}
-				pthread_mutex_unlock(&((*it)->work_queue_mutex));
 			}
 			pthread_mutex_unlock(launch_queue_mutex[i]);
 		}
@@ -550,6 +550,7 @@ void* scheduler(void* scarg) {
 				pthread_mutex_lock(&elem->work_queue_mutex);
 				if(!elem->work_queue.empty()) {
 					target_queue = elem;
+					pthread_mutex_unlock(&elem->work_queue_mutex);
 					break;
 				}
 				pthread_mutex_unlock(&elem->work_queue_mutex);
