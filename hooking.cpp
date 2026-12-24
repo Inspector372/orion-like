@@ -41,6 +41,7 @@
 #include <queue>
 #include <list>
 #include <map>
+#include <vector>
 #include <pthread.h>
 #include <assert.h>
 #include <string.h>
@@ -323,34 +324,58 @@ CUresult CUDAAPI cuMemFreeHost(void* p) {
 
 
 /*
-	*exact* behavior of cudaDeviceSynchronize() need to be inspected.
-
-	For now, it creates a cudaevent, attaches in default_queue.
-	and wait until it gets scheduled and eventually finished.
+    ** Blocks until the device has completed all preceding requested tasks. **
+	This is device-level API, but it's enough to wait for all works that 'client' requested.
+    
+    = Issuing cuEventRecord() on all of its streams, and cuEventSynchronize() on everything.
 */
 cudaError_t cudaDeviceSynchronize(void) {
-	
-	cudaEvent_t event;
-	cudaEventCreate(&event);
-	int idx = get_idx();
 
-	record_cudaEvent new_record;
-	new_record = {event};
-	union record_data new_record_data;
-	new_record_data.r_cudaEvent = new_record;
-	queue_record new_qrecord = {RECORD_CUDAEVENT, new_record_data};
+    int idx = memory_client_idx();
+    if (idx < 0) {
+        static cudaError_t (CUDARTAPI *real_cudaDeviceSynchronize)(void) =
+            (cudaError_t (CUDARTAPI *)(void))real_dlsym(RTLD_NEXT, "cudaDeviceSynchronize");
+        if (!real_cudaDeviceSynchronize) return cudaErrorInitializationError;
+        return real_cudaDeviceSynchronize();
+    }
 
-	pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
-    default_queue[idx]->work_queue.push(new_qrecord);
-    pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+    vector<CUevent> event_vec;
+    vector<CUstream> stream_vec;
 
-    block_on_queue(default_queue[idx]);
+    // Search hStream of all open streams of this client, and call cuEventRecord() on them.
+    pthread_mutex_lock(launch_queue_mutex[idx]);
+    for(launch_queue_t* elem : *launch_queue[idx]) {
+		pthread_mutex_lock(&elem->work_queue_mutex);
+        stream_vec.push_back(elem->pseudo_stream_num);
+	    pthread_mutex_unlock(&elem->work_queue_mutex);
+    }
+    pthread_mutex_unlock(launch_queue_mutex[idx]);
 
+    for(size_t i = 0; i < stream_vec.size(); i++) {
+        CUevent event;
+        cuEventCreate(&event, CU_EVENT_DEFAULT);
+        event_vec.push_back(event);
+        cuEventRecord(event, stream_vec[i]);
+    }
 
-	cudaEventSynchronize(event);
+    CUevent event;
+    cuEventCreate(&event, CU_EVENT_DEFAULT);
+    event_vec.push_back(event);
+    cuEventRecord(event, (CUstream)nullptr);
 
-	cudaEventDestroy(event);
-	return cudaSuccess;
+    // Call cuEventSynchronize() for all events.
+    for(size_t i = 0; i < event_vec.size(); i++) {
+        cuEventSynchronize(event_vec[i]);
+    }
+    
+    // TODO: all synchronous APIs not only wait for default queue to drain,
+    //       but they wait for actual process of stream inside default queue,
+    //       Which need to be implemented like this. update them.
+    
+    // TODO: add default stream(0) behavior to every event/stream APIs.
+
+    return cudaSuccess;
+    
 }
 
 /*
@@ -1100,6 +1125,18 @@ CUresult cuStreamQuery(CUstream hStream) {
 
     CUresult result = CUDA_ERROR_INVALID_HANDLE;
 
+    if(is_default_stream(hStream)) {
+        pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
+        if(default_queue[idx]->work_queue.empty()) {
+            result = real_cuStreamQuery(default_queue[idx]->inner_stream);
+        } else {
+            result = CUDA_ERROR_NOT_READY;
+        }
+        pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+
+        return result;
+    }
+
     pthread_mutex_lock(launch_queue_mutex[idx]);
 	for(launch_queue_t* elem : *launch_queue[idx]) {
 		pthread_mutex_lock(&elem->work_queue_mutex);
@@ -1130,6 +1167,19 @@ CUresult cuStreamSynchronize(CUstream hStream) {
     CUresult result = CUDA_ERROR_INVALID_HANDLE;
 
     SEARCH_AGAIN:
+
+    if(is_default_stream(hStream)) {
+        pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
+        if(default_queue[idx]->work_queue.empty()) {
+            result = real_cuStreamSynchronize(default_queue[idx]->inner_stream);
+        } else {
+            pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+            goto SEARCH_AGAIN;
+        }
+        pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+
+        return result;
+    }
 
     pthread_mutex_lock(launch_queue_mutex[idx]);
 	for(launch_queue_t* elem : *launch_queue[idx]) {
@@ -1172,8 +1222,21 @@ CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
     pthread_mutex_lock(&instance->mutex);
     instance->count += 1;
     pthread_mutex_unlock(&instance->mutex);
-
     pthread_mutex_unlock(event_instance_table_mutex);
+
+    if(is_default_stream(hStream)) {
+        pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
+        record_cuStreamWaitEvent event_record = {hEvent, Flags, instance};
+        record_data data;
+        data.r_cuStreamWaitEvent = event_record;
+        queue_record record = {RECORD_CUSTREAMWAITEVENT, data};
+        
+        default_queue[idx]->work_queue.push(record);
+        
+        result = CUDA_SUCCESS;
+        pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+        return result;
+    }
 
     pthread_mutex_lock(launch_queue_mutex[idx]);
 	for(launch_queue_t* elem : *launch_queue[idx]) {
@@ -1301,6 +1364,25 @@ CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
     // TODO: reject if hEvent is not in event_status_table!!!!!
     event_instance_t* new_instance = NULL;
 
+    if(is_default_stream(hStream)) {
+        pthread_mutex_lock(&default_queue[idx]->work_queue_mutex);
+        new_instance = (event_instance_t*)malloc(sizeof(event_instance_t));
+        new_instance->count = 0;
+        new_instance->done = false;
+        pthread_mutex_init(&new_instance->mutex, NULL);
+
+        record_cuEventRecord event_record = {hEvent, new_instance};
+        record_data data;
+        data.r_cuEventRecord = event_record;
+        queue_record record = {RECORD_CUEVENTRECORD, data};
+
+        default_queue[idx]->work_queue.push(record);
+        result = CUDA_SUCCESS;
+
+        pthread_mutex_unlock(&default_queue[idx]->work_queue_mutex);
+        goto FREE_INSTANCE_AND_LEAVE;
+    }
+
     pthread_mutex_lock(launch_queue_mutex[idx]);
 	for(launch_queue_t* elem : *launch_queue[idx]) {
 		pthread_mutex_lock(&elem->work_queue_mutex);
@@ -1325,6 +1407,7 @@ CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
 	}
 	pthread_mutex_unlock(launch_queue_mutex[idx]);
 
+    FREE_INSTANCE_AND_LEAVE:
     
     if(new_instance != NULL) {
         event_instance_t* prev_instance = NULL;
